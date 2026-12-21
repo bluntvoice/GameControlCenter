@@ -58,6 +58,7 @@ object GameSession : InputManager.InputDeviceListener {
     private val mutableLog = MutableStateFlow<List<String>>(emptyList())
     val log = mutableLog.asStateFlow()
     private val controller = ControllerInput()
+    private val autoResume = AutoResume()
     private val panelContacts = PanelContactGuard()
     private lateinit var app: Application
     lateinit var repository: ProfileRepository
@@ -153,7 +154,7 @@ object GameSession : InputManager.InputDeviceListener {
                 disconnectedDot.setRecovering(false)
             }
             Log.i(TAG, "input_recovery ready=${error == null} paused=${state.value.status == GameStatus.PAUSED}")
-            toast(error ?: if (profile != null) "无障碍已连接，请点继续" else "无障碍已连接")
+            toast(error ?: "无障碍已连接")
             if (error != null && ShellConnection.available() && service?.ready != true) {
                 AccessRecovery.openSettings(app)
             }
@@ -185,7 +186,8 @@ object GameSession : InputManager.InputDeviceListener {
         waitingForInput = false
         disconnectedDot.hide()
         if (state.value.status == GameStatus.PAUSED) {
-            publish(GameStatus.PAUSED, "无障碍已重新连接，点击继续恢复控制")
+            publish(GameStatus.PAUSED, if (autoResume.requested) "无障碍已重连，等待自动恢复控制"
+                else "无障碍已重连，点击继续恢复控制")
         }
         startObserver()
     }
@@ -223,6 +225,7 @@ object GameSession : InputManager.InputDeviceListener {
         disconnectedDot.hide()
         choice = selectedBackend
         editingRequested = edit
+        if (!edit) autoResume.request() else autoResume.resetWindow()
         waitingSince = SystemClock.uptimeMillis()
         publish(GameStatus.WAITING, "等待《蛋仔派对》横屏窗口")
         startObserver()
@@ -290,13 +293,18 @@ object GameSession : InputManager.InputDeviceListener {
         }
     }
 
-    fun pause() = stop("等待继续控制", GameStatus.PAUSED)
+    fun pause() {
+        autoResume.cancel()
+        stop("已手动暂停，点击继续恢复控制", GameStatus.PAUSED)
+    }
 
     fun stop(reason: String = "", status: GameStatus = GameStatus.STOPPED) =
         stopSession(reason, status)
 
     private fun stopSession(reason: String, status: GameStatus, afterRelease: (() -> Unit)? = null) {
+        autoResume.resetWindow()
         if (status == GameStatus.STOPPED) {
+            autoResume.cancel()
             waitingForInput = false
             disconnectedDot.hide()
         }
@@ -336,10 +344,9 @@ object GameSession : InputManager.InputDeviceListener {
             main.removeCallbacks(slowRelease)
             releasing = false
             val label = when {
-                error != null && afterRelease == null -> GameStatus.ERROR
+                error != null -> GameStatus.ERROR
                 stopAfterRelease -> GameStatus.STOPPED
-                waitingForInput -> if (error == null) GameStatus.PAUSED else GameStatus.ERROR
-                error != null -> GameStatus.PAUSED
+                waitingForInput -> GameStatus.PAUSED
                 else -> status
             }
             stopAfterRelease = false
@@ -482,9 +489,10 @@ object GameSession : InputManager.InputDeviceListener {
         if (releasing) return
         val viewport = gameRegion(selected)
         if (viewport == null) {
+            autoResume.resetWindow()
             overlay?.clear()
             if (status in ACTIVE_STATES || status == GameStatus.EDITING) {
-                stop("游戏已失焦、锁屏或离开横屏，返回后可继续", GameStatus.PAUSED)
+                stop("游戏已失焦、锁屏或离开横屏", GameStatus.PAUSED)
             } else if (status == GameStatus.WAITING && SystemClock.uptimeMillis() - waitingSince > 60_000) {
                 stop("未找到横屏游戏窗口，请重新开始", GameStatus.ERROR)
             }
@@ -505,11 +513,26 @@ object GameSession : InputManager.InputDeviceListener {
                 ::pause, ::stopFromOverlay, ::showProfilePicker,
                 mappingViewport = viewport.mapping,
             )
-            GameStatus.PAUSED, GameStatus.ERROR -> overlay?.controls(
-                "继续", status.panelStatus(service?.ready == true && status == GameStatus.PAUSED && canResume()),
-                selected, viewport.toolbar, ::resume, ::stopFromOverlay, ::showProfilePicker,
-                ::editFromOverlay, viewport.mapping,
-            )
+            GameStatus.PAUSED, GameStatus.ERROR -> {
+                var panel = status.panelStatus(service?.ready == true && status == GameStatus.PAUSED && canResume())
+                val busy = waitingForInput || recovering.value || switchingTo != null ||
+                    overlay?.choosingProfile == true || ProbeRuntime.hasSession
+                if (autoResume.shouldResume(panel, viewport.mapping, busy, SystemClock.uptimeMillis())) {
+                    // A cached yellow dot alone is insufficient to start a new touch session.
+                    pausedConnection = null
+                    if (service?.checkConnection() != true) return
+                    if (canResume()) {
+                        editingRequested = false
+                        begin(selected, viewport)
+                        return
+                    }
+                    panel = PanelStatus.REPAIR
+                }
+                overlay?.controls(
+                    "继续", panel, selected, viewport.toolbar, ::resume, ::stopFromOverlay, ::showProfilePicker,
+                    ::editFromOverlay, viewport.mapping,
+                )
+            }
             else -> Unit
         }
     }
@@ -707,20 +730,26 @@ object GameSession : InputManager.InputDeviceListener {
     override fun onInputDeviceAdded(deviceId: Int) {
         val device = InputDevice.getDevice(deviceId) ?: return
         if (!ControllerInput.isController(device)) return
+        pausedConnection = null
         val target = profile ?: runCatching { repository.load(repository.selectedId) }.getOrNull()
         toast("手柄已连接 · ${device.name}", target)
     }
 
     override fun onInputDeviceRemoved(deviceId: Int) {
-        if (deviceId == this.deviceId) stop("手柄已断开，重连后可继续", GameStatus.PAUSED)
+        pausedConnection = null
+        autoResume.resetWindow()
+        if (deviceId == this.deviceId) stop("手柄已断开，等待重连后自动恢复", GameStatus.PAUSED)
         else if (screenContacts?.usesDevice(deviceId) == true) stop("触摸设备已断开", GameStatus.PAUSED)
     }
 
     override fun onInputDeviceChanged(deviceId: Int) {
-        if (deviceId == this.deviceId) stop("手柄能力已变化，请继续前确认设备", GameStatus.PAUSED)
+        pausedConnection = null
+        autoResume.resetWindow()
+        if (deviceId == this.deviceId) stop("手柄能力已变化，正在重新识别", GameStatus.PAUSED)
     }
 
     private fun publish(status: GameStatus, detail: String, backend: String = "", viewport: Viewport? = null) {
+        if (status == GameStatus.ERROR) autoResume.cancel()
         val next = GameSnapshot(status, detail, backend, viewport)
         if (mutableState.value == next) return
         pausedConnection = null

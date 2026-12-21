@@ -2,7 +2,7 @@
 
 Android 17 真机开发项目。已实现 Shizuku 游戏控制、本地方案、悬浮编辑和 Material 3 界面。真实玩法和稳定性验收按测试记录区分。
 
-[安装与操作](docs/playtest.md) · [验收记录](docs/verification.md) · [环境、迁移与技术路线](docs/phase-0.md)
+[安装与操作](docs/playtest.md) · [更新记录](CHANGELOG.md) · [验收记录](docs/verification.md) · [环境、迁移与技术路线](docs/phase-0.md)
 
 ## 后续开发计划
 

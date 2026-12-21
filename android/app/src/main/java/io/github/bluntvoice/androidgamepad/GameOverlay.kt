@@ -42,6 +42,7 @@ class GameOverlay(private val context: Context, private val repository: ProfileR
         setColor(panelStatus.color)
     }
     private var profilePicker: View? = null
+    internal val choosingProfile get() = profilePicker != null
     private var notice: View? = null
     private val main = Handler(context.mainLooper)
     private val expireNotice = Runnable(::clearNotice)

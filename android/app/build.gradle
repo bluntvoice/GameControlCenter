@@ -11,8 +11,8 @@ android {
         applicationId 'io.github.bluntvoice.androidgamepad'
         minSdk 34
         targetSdk 34
-        versionCode 25
-        versionName '0.1.0-beta.16'
+        versionCode 26
+        versionName '0.1.0-beta.17'
     }
 
     buildFeatures {

@@ -30,7 +30,7 @@ internal class InputBinding(private val configure: (CaptureConfig) -> Boolean) {
     fun verify(matches: Boolean): Boolean {
         if (ready && matches) return true
         if (current.joystick) {
-            // Lost capture must go through pause and release before another user start.
+            // Lost capture must go through pause and release before control can resume.
             current = CaptureConfig()
             ready = false
             return false

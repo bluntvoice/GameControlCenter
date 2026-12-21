@@ -11,7 +11,24 @@ import android.view.InputDevice
 import android.view.InputEvent
 import android.view.MotionEvent
 import java.lang.reflect.InvocationTargetException
+import java.lang.reflect.Method
 import kotlin.system.exitProcess
+
+internal fun Method.checkedInjector(): Method {
+    check(returnType == Boolean::class.javaPrimitiveType) { "系统触控接口的返回类型不兼容，已停止控制" }
+    return this
+}
+
+internal fun touchError(failure: Throwable): String {
+    val cause = (failure as? InvocationTargetException)?.targetException ?: failure
+    return when (cause) {
+        is ReflectiveOperationException, is LinkageError ->
+            "当前系统缺少兼容的触控或前台窗口接口（${cause.javaClass.simpleName}）"
+        is SecurityException -> "系统拒绝访问触控或前台窗口接口，请检查 Shizuku 权限"
+        is IllegalStateException -> cause.message ?: "触控状态异常"
+        else -> "${cause.javaClass.simpleName}: ${cause.message}"
+    }
+}
 
 /**
  * Shizuku owns this process. Only the owning app UID can supply test frames,
@@ -21,27 +38,37 @@ class ShellTouchService : ITouchService.Stub() {
     private val stream = PointerStream()
     private val watchdogHandler = Handler(Looper.getMainLooper())
     private var owner: IBinder? = null
-    private val death = IBinder.DeathRecipient { synchronized(this) { reset() } }
-    private val watchdog = Runnable { synchronized(this) { reset() } }
+    private var death: IBinder.DeathRecipient? = null
+    private var deadline = 0L
+    private val watchdog = object : Runnable {
+        override fun run() {
+            synchronized(this@ShellTouchService) {
+                if (owner == null || watchdogHandler.hasCallbacks(this)) return
+                val remaining = deadline - SystemClock.uptimeMillis()
+                if (remaining <= 0) reset() else watchdogHandler.postDelayed(this, remaining)
+            }
+        }
+    }
     private var ownerUid = -1
     private var targetUid = -1
     private var foregroundPackage = ""
     private var downTime = 0L
     private val manager by lazy {
         Class.forName("android.hardware.input.InputManagerGlobal").getMethod("getInstance").invoke(null)
-            ?: error("InputManagerGlobal unavailable")
+            ?: error("系统输入管理服务不可用")
     }
     private val injector by lazy {
         manager.javaClass.getMethod("injectInputEvent", InputEvent::class.java,
-            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType).checkedInjector()
     }
 
     private val generalInjector by lazy {
         manager.javaClass.getMethod("injectInputEvent", InputEvent::class.java, Int::class.javaPrimitiveType)
+            .checkedInjector()
     }
     private val taskManager by lazy {
         Class.forName("android.app.ActivityTaskManager").getMethod("getService").invoke(null)
-            ?: error("ActivityTaskManager unavailable")
+            ?: error("系统前台任务管理服务不可用")
     }
     private val focusedTask by lazy {
         Class.forName("android.app.IActivityTaskManager").getMethod("getFocusedRootTaskInfo")
@@ -49,7 +76,7 @@ class ShellTouchService : ITouchService.Stub() {
 
     @Synchronized
     override fun open(owner: IBinder, targetUid: Int, foregroundPackage: String): String? = checked {
-        check(Process.myUid() == 2000) { "原型仅支持 Shizuku shell 模式" }
+        check(Process.myUid() == 2000) { "仅支持 Shizuku shell 模式" }
         check(this.owner == null || Binder.getCallingUid() == ownerUid) { "触控会话已由其他客户端占用" }
         val uid = Binder.getCallingUid()
         check(uid >= 10_000 && targetUid >= 10_000)
@@ -62,11 +89,21 @@ class ShellTouchService : ITouchService.Stub() {
             check(isForeground(foregroundPackage)) { "Shizuku 未核实目标游戏在主显示屏前台" }
         }
         check(reset()) { "上一次触控取消失败" }
-        owner.linkToDeath(death, 0)
+        val recipient = object : IBinder.DeathRecipient {
+            override fun binderDied() {
+                synchronized(this@ShellTouchService) {
+                    if (death === this) reset()
+                }
+            }
+        }
+        owner.linkToDeath(recipient, 0)
+        death = recipient
         this.owner = owner
         ownerUid = uid
         this.targetUid = targetUid
         this.foregroundPackage = foregroundPackage
+        deadline = SystemClock.uptimeMillis() + TOUCH_TIMEOUT_MS
+        watchdogHandler.postDelayed(watchdog, TOUCH_TIMEOUT_MS)
     }
 
     @Synchronized
@@ -79,6 +116,7 @@ class ShellTouchService : ITouchService.Stub() {
             Contact(id, Point(coordinates[i], coordinates[i + 1]), Point(coordinates[i + 2], coordinates[i + 3]))
         }
         try {
+            check(SystemClock.uptimeMillis() < deadline) { "触控心跳超时，请重新连接" }
             if (contacts.isNotEmpty() && foregroundPackage.isNotEmpty()) {
                 check(isForeground(foregroundPackage)) { "目标游戏已经离开前台" }
             }
@@ -86,9 +124,11 @@ class ShellTouchService : ITouchService.Stub() {
         } catch (failure: Exception) {
             reset()
             throw failure
+        } catch (failure: LinkageError) {
+            reset()
+            throw failure
         }
-        watchdogHandler.removeCallbacks(watchdog)
-        watchdogHandler.postDelayed(watchdog, 1200)
+        deadline = SystemClock.uptimeMillis() + TOUCH_TIMEOUT_MS
     }
 
     @Synchronized
@@ -108,7 +148,9 @@ class ShellTouchService : ITouchService.Stub() {
         watchdogHandler.removeCallbacks(watchdog)
         val cancelled = runCatching { stream.cancel(::inject) }.getOrDefault(false)
         stream.reset()
-        owner?.let { runCatching { it.unlinkToDeath(death, 0) } }
+        death?.let { recipient -> runCatching { owner?.unlinkToDeath(recipient, 0) } }
+        death = null
+        deadline = 0L
         owner = null
         ownerUid = -1
         targetUid = -1
@@ -163,7 +205,8 @@ class ShellTouchService : ITouchService.Stub() {
         block()
         null
     } catch (failure: Exception) {
-        val cause = (failure as? InvocationTargetException)?.targetException ?: failure
-        "${cause.javaClass.simpleName}: ${cause.message}"
+        touchError(failure)
+    } catch (failure: LinkageError) {
+        touchError(failure)
     }
 }

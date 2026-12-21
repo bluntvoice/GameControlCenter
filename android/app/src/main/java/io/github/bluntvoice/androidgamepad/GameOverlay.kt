@@ -1,15 +1,19 @@
 package io.github.bluntvoice.androidgamepad
 
+import android.app.ActivityManager
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.os.Handler
 import android.os.SystemClock
 import android.text.TextUtils
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
+import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -29,6 +33,14 @@ class GameOverlay(private val context: Context, private val repository: ProfileR
     private var panel: View? = null
     private var panelKey = ""
     private var panelViewport: Viewport? = null
+    private var panelStatus = PanelStatus.REPAIR
+    internal var statusDotBounds: Rect? = null
+        private set
+    private val statusDot = GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        setSize(dp(8), dp(8))
+        setColor(panelStatus.color)
+    }
     private var profilePicker: View? = null
     private var notice: View? = null
     private val main = Handler(context.mainLooper)
@@ -36,11 +48,14 @@ class GameOverlay(private val context: Context, private val repository: ProfileR
     internal val hasNotice get() = notice != null
 
     private var hints: HintCanvas? = null
+    private val memory = OverlayMemory()
+    private val memoryInfo = ActivityManager.MemoryInfo()
     private var hintsKey: Triple<String, Int, Viewport>? = null
     private val panelLocation = IntArray(2)
 
-    fun controls(
+    internal fun controls(
         label: String,
+        status: PanelStatus,
         profile: Profile,
         viewport: Viewport,
         toggle: () -> Unit,
@@ -50,6 +65,10 @@ class GameOverlay(private val context: Context, private val repository: ProfileR
         mappingViewport: Viewport = viewport,
     ) {
         showHints(profile, mappingViewport)
+        if (panelStatus != status) {
+            panelStatus = status
+            statusDot.setColor(status.color)
+        }
         if (panelKey == label && panelViewport == viewport && panel != null) return
         clearPanel()
         clearProfilePicker()
@@ -57,7 +76,7 @@ class GameOverlay(private val context: Context, private val repository: ProfileR
 
         fun redrawControls() {
             clearPanel()
-            controls(label, profile, viewport, toggle, stop, chooseProfile, edit, mappingViewport)
+            controls(label, panelStatus, profile, viewport, toggle, stop, chooseProfile, edit, mappingViewport)
         }
 
         fun place(next: PanelPlacement) {
@@ -66,6 +85,10 @@ class GameOverlay(private val context: Context, private val repository: ProfileR
         }
 
         fun toggleHints() {
+            if (memory.constrained) {
+                Toast.makeText(context, "内存紧张，键位提示暂时隐藏，原设置已保留", Toast.LENGTH_SHORT).show()
+                return
+            }
             runCatching { repository.showHints = !repository.showHints }.onSuccess {
                 redrawControls()
             }.onFailure {
@@ -77,11 +100,25 @@ class GameOverlay(private val context: Context, private val repository: ProfileR
             flags = flags or WindowManager.LayoutParams.FLAG_SPLIT_TOUCH
             title = if (placement.collapsed) "安卓手柄控制台边缘拉手" else "安卓手柄控制台"
         }
+        fun TextView.showStatusDot() {
+            val inset = dp(4)
+            foreground = InsetDrawable(statusDot, 0, inset, 0, 0)
+            foregroundGravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            setPadding(0, dp(6), 0, 0)
+            // The system may detach the accessibility window before onUnbind.
+            addOnLayoutChangeListener { handle, _, _, _, _, _, _, _, _ ->
+                handle.getLocationOnScreen(panelLocation)
+                val size = statusDot.intrinsicWidth
+                val left = panelLocation[0] + (handle.width - size) / 2
+                val top = panelLocation[1] + inset
+                statusDotBounds = Rect(left, top, left + size, top + size)
+            }
+        }
         val grip = TextView(context).apply {
             text = "⠿"
             contentDescription = "拖动控制悬浮条"
             textSize = 20f
-            minWidth = dp(36)
+            minWidth = dp(48)
             minHeight = dp(48)
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
@@ -95,6 +132,7 @@ class GameOverlay(private val context: Context, private val repository: ProfileR
                     gravity = Gravity.CENTER
                     setTextColor(Color.WHITE)
                     background = panelBackground()
+                    showStatusDot()
                     importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
                 }, FrameLayout.LayoutParams(dp(32), dp(52), if (placement.edge == PanelEdge.LEFT) {
                     Gravity.LEFT
@@ -109,10 +147,15 @@ class GameOverlay(private val context: Context, private val repository: ProfileR
             row().apply {
                 alpha = repository.panelOpacity
                 background = panelBackground()
+                grip.showStatusDot()
                 addView(grip)
                 addView(button(label, toggle, compact = true))
                 addView(button("方案", chooseProfile, compact = true))
-                val hintsAction = if (repository.showHints) "隐藏键位" else "显示键位"
+                val hintsAction = when {
+                    memory.constrained -> "内存紧张"
+                    repository.showHints -> "隐藏键位"
+                    else -> "显示键位"
+                }
                 addView(button(hintsAction, ::toggleHints, compact = true))
                 if (edit != null) addView(button("编辑", edit, compact = true))
                 addView(button("停止", stop, compact = true))
@@ -148,7 +191,8 @@ class GameOverlay(private val context: Context, private val repository: ProfileR
         var top = 0
         val slop = ViewConfiguration.get(context).scaledTouchSlop
         var moved = false
-        grip.setOnTouchListener { _, event ->
+        grip.setOnClickListener { clearProfilePicker() }
+        grip.setOnTouchListener { handle, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     clearProfilePicker()
@@ -171,7 +215,7 @@ class GameOverlay(private val context: Context, private val repository: ProfileR
                 MotionEvent.ACTION_UP -> if (moved) {
                     place(PanelPlacement.fromDrag(params.x - viewport.left, params.y - viewport.top,
                         xTravel, yTravel, dp(72)))
-                }
+                } else handle.performClick()
                 MotionEvent.ACTION_CANCEL -> if (moved) {
                     params.x = left
                     params.y = top
@@ -204,7 +248,7 @@ class GameOverlay(private val context: Context, private val repository: ProfileR
         }
         content.addView(header)
         content.addView(TextView(context).apply {
-            text = "当前 · ${current.name}"
+            text = context.getString(R.string.current_profile, current.name)
             textSize = 13f
             setTextColor(0xFFB8C9DE.toInt())
             maxLines = 1
@@ -217,7 +261,7 @@ class GameOverlay(private val context: Context, private val repository: ProfileR
                 for (profile in profiles) {
                     val selected = profile.id == current.id
                     addView(TextView(context).apply {
-                        text = if (selected) "✓  ${profile.name}" else profile.name
+                        text = if (selected) context.getString(R.string.selected_profile, profile.name) else profile.name
                         setTextColor(Color.WHITE)
                         minHeight = dp(48)
                         setPadding(dp(12), dp(5), dp(12), dp(5))
@@ -273,7 +317,21 @@ class GameOverlay(private val context: Context, private val repository: ProfileR
     }
 
     private fun showHints(profile: Profile, viewport: Viewport) {
-        if (!repository.showHints) {
+        val enabled = repository.showHints
+        if ((enabled || memory.constrained) && memory.shouldCheck(SystemClock.uptimeMillis())) {
+            val previous = memory.constrained
+            try {
+                context.getSystemService(ActivityManager::class.java).getMemoryInfo(memoryInfo)
+                memory.update(memoryInfo.lowMemory, memoryInfo.availMem, memoryInfo.threshold)
+            } catch (failure: RuntimeException) {
+                Log.w("GamepadSession", "Cannot read memory state", failure)
+            }
+            if (previous != memory.constrained) {
+                panelKey = ""
+                Log.i("GamepadSession", "Memory pressure: suspend hints=${memory.constrained}")
+            }
+        }
+        if (!enabled || memory.constrained) {
             clearHints()
             return
         }
@@ -372,7 +430,16 @@ class GameOverlay(private val context: Context, private val repository: ProfileR
         main.removeCallbacks(expireNotice)
         val previous = notice
         notice = null
-        if (previous != null) runCatching { windows.removeViewImmediate(previous) }
+        detach(previous)
+    }
+
+    private fun detach(previous: View?) {
+        if (previous == null) return
+        try {
+            windows.removeViewImmediate(previous)
+        } catch (failure: RuntimeException) {
+            Log.w("GamepadSession", "Failed to detach ${previous.javaClass.simpleName}", failure)
+        }
     }
 
     fun clear() {
@@ -386,21 +453,22 @@ class GameOverlay(private val context: Context, private val repository: ProfileR
         val previous = hints
         hints = null
         hintsKey = null
-        if (previous != null) runCatching { windows.removeViewImmediate(previous) }
+        detach(previous)
     }
 
     private fun clearProfilePicker() {
         val previous = profilePicker
         profilePicker = null
-        if (previous != null) runCatching { windows.removeViewImmediate(previous) }
+        detach(previous)
     }
 
     private fun clearPanel() {
         val previous = panel
+        statusDotBounds = null
         panel = null
         panelKey = ""
         panelViewport = null
-        if (previous != null) runCatching { windows.removeViewImmediate(previous) }
+        detach(previous)
     }
 
     private fun show(view: View, params: WindowManager.LayoutParams, key: String, strict: Boolean = false) {
@@ -421,14 +489,20 @@ class GameOverlay(private val context: Context, private val repository: ProfileR
         if (compact) TextView(context).apply {
             text = label
             textSize = 13f
+            minWidth = dp(48)
             minHeight = dp(48)
             gravity = Gravity.CENTER
-            setPadding(dp(11), 0, dp(11), 0)
+            setPadding(dp(8), 0, dp(8), 0)
             setTextColor(Color.WHITE)
             isFocusable = true
             setOnClickListener { action() }
-        } else NativeButton(context).apply {
+        } else NativeButton(context, null, android.R.attr.borderlessButtonStyle).apply {
             text = label
+            minWidth = dp(48)
+            minimumWidth = dp(48)
+            minHeight = dp(48)
+            setPadding(dp(12), 0, dp(12), 0)
+            setTextColor(Color.WHITE)
             setOnClickListener { action() }
         }
 

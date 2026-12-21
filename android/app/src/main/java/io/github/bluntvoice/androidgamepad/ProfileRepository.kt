@@ -1,13 +1,23 @@
 package io.github.bluntvoice.androidgamepad
 
+import android.app.Application
 import android.content.Context
+import android.content.SharedPreferences
 import android.net.Uri
 import android.util.AtomicFile
+import androidx.core.content.edit
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 
-class ProfileRepository(private val context: Context) {
+// Synchronous writes must surface disk failures before the session uses the new settings.
+internal inline fun SharedPreferences.commitChecked(message: String, write: SharedPreferences.Editor.() -> Unit) {
+    val editor = edit()
+    editor.write()
+    check(editor.commit()) { message }
+}
+
+class ProfileRepository(private val context: Application) {
     private val directory = File(context.filesDir, "profiles").apply { mkdirs() }
     private val preferences = context.getSharedPreferences("gamepad-settings", Context.MODE_PRIVATE)
     private val originals = context.assets.list("profiles").orEmpty()
@@ -21,14 +31,14 @@ class ProfileRepository(private val context: Context) {
         get() = preferences.getString("profile", null)?.takeIf { it in ids() } ?: ARENA_ID
         set(value) {
             require(value in ids())
-            check(preferences.edit().putString("profile", value).commit()) { "无法保存所选方案" }
+            preferences.commitChecked("无法保存所选方案") { putString("profile", value) }
         }
 
     var backendChoice: BackendChoice
         get() = runCatching { BackendChoice.valueOf(preferences.getString("backend", "AUTO")!!) }
             .getOrDefault(BackendChoice.AUTO)
         set(value) {
-            check(preferences.edit().putString("backend", value.name).commit()) { "无法保存后端设置" }
+            preferences.commitChecked("无法保存后端设置") { putString("backend", value.name) }
         }
 
     fun ids() = (originals.keys + directory.listFiles().orEmpty()
@@ -42,7 +52,7 @@ class ProfileRepository(private val context: Context) {
     fun saveOrder(order: List<String>) {
         val available = ids()
         require(order.size == available.size && order.toSet() == available.toSet()) { "方案列表已变化，请重试" }
-        check(preferences.edit().putString("profileOrder", order.joinToString(",")).commit()) { "无法保存方案顺序" }
+        preferences.commitChecked("无法保存方案顺序") { putString("profileOrder", order.joinToString(",")) }
     }
 
     fun all(): List<Profile> = orderedIds().map(::load)
@@ -71,11 +81,11 @@ class ProfileRepository(private val context: Context) {
 
     var hybridTouch: Boolean
         get() = preferences.getBoolean("hybridTouch", false)
-        set(value) { check(preferences.edit().putBoolean("hybridTouch", value).commit()) }
+        set(value) { preferences.commitChecked("无法保存触屏并用设置") { putBoolean("hybridTouch", value) } }
 
     var showHints: Boolean
         get() = preferences.getBoolean("showHints", true)
-        set(value) { check(preferences.edit().putBoolean("showHints", value).commit()) }
+        set(value) { preferences.commitChecked("无法保存键位显示设置") { putBoolean("showHints", value) } }
 
     fun hintColor(key: HintKey): Int = if (key.fixed) key.color
         else preferences.getInt("hintColor.${key.name}", key.color)
@@ -83,9 +93,9 @@ class ProfileRepository(private val context: Context) {
     fun saveHintColor(key: HintKey, color: Int?) {
         require(!key.fixed)
         val entry = "hintColor.${key.name}"
-        val edit = preferences.edit()
-        if (color == null) edit.remove(entry) else edit.putInt(entry, color)
-        check(edit.commit()) { "无法保存键位颜色" }
+        preferences.commitChecked("无法保存键位颜色") {
+            if (color == null) remove(entry) else putInt(entry, color)
+        }
     }
 
     val hintOpacity get() = preferences.getFloat("hintOpacity", .72f)
@@ -100,12 +110,19 @@ class ProfileRepository(private val context: Context) {
 
     fun saveOverlayOpacity(hint: Float, panel: Float) {
         require(hint in .15f..1f && panel in .35f..1f)
-        check(preferences.edit().putFloat("hintOpacity", hint).putFloat("panelOpacity", panel).commit())
+        preferences.commitChecked("无法保存悬浮层透明度") {
+            putFloat("hintOpacity", hint)
+            putFloat("panelOpacity", panel)
+        }
     }
 
     internal fun savePanelPlacement(placement: PanelPlacement) {
-        preferences.edit().putFloat("panelX", placement.position.x).putFloat("panelY", placement.position.y)
-            .putString("panelEdge", placement.edge?.name).putBoolean("panelCollapsed", placement.collapsed).apply()
+        preferences.edit {
+            putFloat("panelX", placement.position.x)
+            putFloat("panelY", placement.position.y)
+            putString("panelEdge", placement.edge?.name)
+            putBoolean("panelCollapsed", placement.collapsed)
+        }
     }
 
     fun restore(id: String): Profile = persist(requireNotNull(originals[id]) { "此方案没有内置原始版本" })
@@ -132,17 +149,19 @@ class ProfileRepository(private val context: Context) {
     }
 
     fun invert(axisX: Boolean, value: Boolean) {
-        check(preferences.edit().putBoolean(if (axisX) "invertRightX" else "invertRightY", value).commit()) {
-            "无法保存轴向设置"
+        preferences.commitChecked("无法保存轴向设置") {
+            putBoolean(if (axisX) "invertRightX" else "invertRightY", value)
         }
     }
 
     fun saveCenter(device: android.view.InputDevice, input: ControllerState) {
         Calibration(input.left, input.right)
         val prefix = "device.${device.descriptor}"
-        check(preferences.edit().putFloat("$prefix.leftX", input.left.x).putFloat("$prefix.leftY", input.left.y)
-            .putFloat("$prefix.rightX", input.right.x).putFloat("$prefix.rightY", input.right.y).commit()) {
-            "无法保存摇杆校准"
+        preferences.commitChecked("无法保存摇杆校准") {
+            putFloat("$prefix.leftX", input.left.x)
+            putFloat("$prefix.leftY", input.left.y)
+            putFloat("$prefix.rightX", input.right.x)
+            putFloat("$prefix.rightY", input.right.y)
         }
     }
 
@@ -170,7 +189,7 @@ class ProfileRepository(private val context: Context) {
         }
         check(file.readFully().contentEquals(raw)) { "方案保存校验失败" }
         if (profile.id !in previousOrder) {
-            preferences.edit().putString("profileOrder", (previousOrder + profile.id).joinToString(",")).apply()
+            preferences.edit { putString("profileOrder", (previousOrder + profile.id).joinToString(",")) }
         }
         return profile
     }

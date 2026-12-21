@@ -17,26 +17,36 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
@@ -49,6 +59,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
@@ -66,11 +78,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -81,11 +96,19 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -104,8 +127,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        ProbeRuntime.initialize(this)
-        GameSession.initialize(this)
+        ProbeRuntime.initialize(application)
+        GameSession.initialize(application)
         enableEdgeToEdge()
         val callback = window.callback
         window.callback = object : Window.Callback by callback {
@@ -151,7 +174,7 @@ class MainActivity : ComponentActivity() {
         return super.dispatchGenericMotionEvent(event)
     }
 
-    @OptIn(ExperimentalMaterial3Api::class)
+    @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
     @Composable
     private fun Console() {
         val repository = GameSession.repository
@@ -164,25 +187,29 @@ class MainActivity : ComponentActivity() {
         var page by rememberSaveable { mutableStateOf(Page.HOME) }
         var revision by remember { mutableIntStateOf(0) }
         val resume by resumeRevision.collectAsState()
-        val catalog = remember(revision, resume) { repository.all() }
         val profile = remember(revision, resume) { repository.load(repository.selectedId) }
         val backend = remember(revision, resume) { repository.backendChoice }
-        val session by GameSession.state.collectAsState()
+        val session by GameSession.state.collectAsStateWithLifecycle()
         var attached by remember { mutableStateOf(ControllerInput.currentController()) }
-        var accessReady by remember { mutableStateOf(GameSession.service != null) }
+        var accessReady by remember { mutableStateOf(GameSession.service?.ready == true) }
+        var foregroundProtected by remember { mutableStateOf(GameSession.service?.protectedInForeground == true) }
         var accessEnabled by remember { mutableStateOf(ControllerService.isEnabledInSettings(this)) }
-        var shellReachable by remember { mutableStateOf(Shizuku.pingBinder()) }
-        var shellReady by remember { mutableStateOf(ShellConnection.available()) }
-        var clock by remember { mutableStateOf(SystemClock.uptimeMillis()) }
+        var shellReachable by remember { mutableStateOf(false) }
+        var shellReady by remember { mutableStateOf(false) }
+        var clock by remember { mutableLongStateOf(SystemClock.uptimeMillis()) }
         LaunchedEffect(Unit) {
-            while (true) {
-                attached = ControllerInput.currentController()
-                accessReady = GameSession.service != null
-                accessEnabled = accessReady || ControllerService.isEnabledInSettings(this@MainActivity)
-                shellReachable = Shizuku.pingBinder()
-                shellReady = ShellConnection.available()
-                clock = SystemClock.uptimeMillis()
-                delay(700)
+            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                while (true) {
+                    attached = ControllerInput.currentController()
+                    val service = GameSession.service
+                    accessReady = service?.checkConnection() == true
+                    foregroundProtected = service?.protectedInForeground == true
+                    accessEnabled = accessReady || ControllerService.isEnabledInSettings(this@MainActivity)
+                    shellReachable = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+                    shellReady = shellReachable && ShellConnection.authorized()
+                    clock = SystemClock.uptimeMillis()
+                    delay(700)
+                }
             }
         }
         LaunchedEffect(page) {
@@ -217,14 +244,15 @@ class MainActivity : ComponentActivity() {
         var duplicateTitle by rememberSaveable { mutableStateOf<String?>(null) }
         duplicateTitle?.let { proposed ->
             AlertDialog(
+                modifier = Modifier.width(320.dp),
                 onDismissRequest = { duplicateTitle = null },
-                title = { Text("复制 ${profile.name}") },
+                title = { Text("复制方案") },
                 text = {
                     OutlinedTextField(proposed, { duplicateTitle = it }, label = { Text("副本名称") },
                         singleLine = true, modifier = Modifier.fillMaxWidth())
                 },
                 confirmButton = {
-                    Button(enabled = proposed.trim().length in 1..80, onClick = {
+                    TextButton(enabled = proposed.trim().length in 1..80, onClick = {
                         change {
                             val copied = repository.duplicate(profile.id, proposed)
                             GameSession.stop()
@@ -238,48 +266,38 @@ class MainActivity : ComponentActivity() {
                 dismissButton = { TextButton(onClick = { duplicateTitle = null }) { Text("取消") } },
             )
         }
-        val navIcons = listOf(Icons.Filled.Home, Icons.AutoMirrored.Filled.List, Icons.Filled.Info, Icons.Filled.Settings)
-        Scaffold(
-            topBar = { TopAppBar(title = { Text(if (page == Page.HOME) "安卓手柄控制台" else page.label) }) },
-            snackbarHost = { SnackbarHost(notifications) },
-            bottomBar = {
-                NavigationBar {
-                    Page.entries.forEachIndexed { index, entry ->
-                        NavigationBarItem(
-                            selected = entry == page,
-                            onClick = { page = entry },
-                            icon = { Icon(navIcons[index], contentDescription = null) },
-                            label = { Text(entry.label) },
-                        )
-                    }
-                }
-            },
-        ) { padding ->
+        ConsoleLayout(page, { page = it }, notifications) { padding ->
             var viewport by remember { mutableStateOf(Rect.Zero) }
             val scroll = rememberScrollState()
             Box(Modifier.fillMaxSize().padding(padding).onGloballyPositioned { viewport = it.boundsInRoot() },
                 contentAlignment = Alignment.TopCenter) {
                 Column(
                     Modifier.widthIn(max = 680.dp).fillMaxWidth().verticalScroll(scroll)
-                        .padding(horizontal = 20.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     when (page) {
                         Page.HOME -> Dashboard(
-                            profile, session, attached, accessReady, accessEnabled, shellReachable, shellReady, backend,
+                            profile, session, attached, accessReady, accessEnabled, foregroundProtected, shellReachable, shellReady, backend,
                             start = { launchGame(false) },
                             edit = { launchGame(true) },
                             stop = { GameSession.stop() },
-                            openSettings = { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
+                            openSettings = { AccessRecovery.openSettings(this@MainActivity) },
                             authorize = {
-                                if (shellReachable) change {
+                                change {
                                     if (!shellReady) Shizuku.requestPermission(1)
                                     if (shellReady) "Shizuku 已授权" else "请在系统弹窗中完成授权"
-                                } else report("请先在 Shizuku 中启动服务")
+                                }
                             },
                         )
                         Page.PROFILES -> {
-                            Text("本地方案", style = MaterialTheme.typography.titleLarge)
+                            val catalog = remember(revision, resume) { repository.all() }
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Text("本地方案", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                                TextButton(onClick = {
+                                    import.launch(arrayOf("application/json", "application/octet-stream", "text/plain"))
+                                }) { Text("导入方案") }
+                            }
                             ProfileOrderList(catalog, profile.id, scroll, viewport, select = { item ->
                                 if (item.id != profile.id) {
                                     runCatching {
@@ -295,76 +313,100 @@ class MainActivity : ComponentActivity() {
                                     onFailure = { report(it.message ?: "无法保存方案顺序"); false },
                                 )
                             })
-                            OutlinedButton(onClick = { import.launch(arrayOf("application/json", "application/octet-stream", "text/plain")) }) {
-                                Text("导入方案文件")
-                            }
-                            OutlinedButton(onClick = { duplicateTitle = profile.name.take(74) + "（手机）" }) {
-                                Text("复制方案")
-                            }
-                            Button(onClick = { launchGame(true) }, enabled = accessReady) { Text("在游戏内编辑") }
-                            if (repository.isBuiltin(profile.id)) {
-                                TextButton(onClick = {
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(onClick = { launchGame(true) }, enabled = accessReady) { Text("游戏内编辑") }
+                                OutlinedButton(onClick = { duplicateTitle = profile.name.take(74) + "（手机）" }) {
+                                    Text("复制方案")
+                                }
+                                if (repository.isBuiltin(profile.id)) RestoreAction(profile) {
                                     change {
                                         GameSession.stop()
                                         val restored = repository.restore(profile.id)
                                         revision++
                                         "已恢复 ${restored.name} 的原始配置"
                                     }
-                                }) { Text("恢复原始配置") }
+                                }
                             }
                         }
                         Page.DIAGNOSTICS -> {
                             val latest by diagnosticFlow.collectAsState()
-                            val background by GameSession.diagnostics.collectAsState()
+                            val background by GameSession.diagnostics.collectAsStateWithLifecycle()
                             val sample = if (latest.lastMs >= background.lastMs) latest else background
                             Diagnostics(sample, attached, profile, clock)
-                            OutlinedButton(onClick = {
-                                GameSession.stop()
-                                startActivity(Intent(this@MainActivity, ProbeActivity::class.java)
-                                    .putExtra("backend", backend.name))
-                            }) { Text("打开触控测试画布") }
-                            packageManager.getLaunchIntentForPackage("cn.axi.gamepad.an")?.let { intent ->
-                                TextButton(onClick = { startActivity(intent) }) { Text("打开手柄·阿西西") }
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(onClick = {
+                                    GameSession.stop()
+                                    startActivity(Intent(this@MainActivity, ProbeActivity::class.java)
+                                        .putExtra("backend", backend.name))
+                                }) { Text("触控测试") }
+                                TextButton(
+                                    enabled = attached?.id == sample.deviceId && sample.deviceId != null,
+                                    onClick = {
+                                        change {
+                                            val device = requireNotNull(attached)
+                                            require(clock - sample.lastMs < 3000) { "请拨动摇杆后松手，再校准中心" }
+                                            repository.saveCenter(device, sample.state)
+                                            revision++
+                                            "已保存摇杆中心"
+                                        }
+                                    },
+                                ) { Text("校准中心") }
+                                packageManager.getLaunchIntentForPackage("cn.axi.gamepad.an")?.let { intent ->
+                                    TextButton(onClick = { startActivity(intent) }) { Text("手柄·阿西西") }
+                                }
                             }
-                            TextButton(
-                                enabled = attached?.id == sample.deviceId && sample.deviceId != null,
-                                onClick = {
-                                    change {
-                                        val device = requireNotNull(attached)
-                                        require(clock - sample.lastMs < 3000) { "请拨动摇杆后松手，再校准中心" }
-                                        repository.saveCenter(device, sample.state)
-                                        revision++
-                                        "已保存 ${device.name} 的摇杆中心"
-                                    }
-                                },
-                            ) { Text("校准当前摇杆中心") }
                         }
                         Page.SETTINGS -> {
                             val notificationsAllowed = remember(resume) {
                                 getSystemService(NotificationManager::class.java).areNotificationsEnabled()
                             }
-                            StatusRow("系统通知", if (notificationsAllowed) "已允许" else "未允许", notificationsAllowed)
-                            OutlinedButton(onClick = {
-                                startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                                    .putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
-                            }) { Text("打开系统通知设置") }
-                            HorizontalDivider()
-                            Text("默认触控后端", style = MaterialTheme.typography.titleLarge)
-                            BackendChoice.entries.forEach { option ->
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    RadioButton(selected = option == backend, onClick = {
-                                        change {
-                                            GameSession.stop()
-                                            repository.backendChoice = option
-                                            revision++
-                                            "已保存触控后端"
-                                        }
-                                    })
-                                    Text(option.label())
+                            val overlayAllowed = remember(resume) { Settings.canDrawOverlays(this@MainActivity) }
+                            Column {
+                                SectionTitle("系统权限")
+                                SettingsLink("系统通知", if (notificationsAllowed) "已允许" else "未允许") {
+                                    startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                        .putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
+                                }
+                                SettingsLink("显示在其他应用上层",
+                                    if (overlayAllowed) "已允许 · 无障碍断开后保留红点" else "可选 · 允许后可保留断连红点") {
+                                    runCatching { startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION)) }
+                                        .onFailure { report("请在系统设置中允许安卓手柄控制台显示在其他应用上层") }
                                 }
                             }
                             HorizontalDivider()
-                            Text(profile.name, style = MaterialTheme.typography.titleLarge)
+                            Column {
+                                SectionTitle("手柄与触控")
+                                BackendSetting(backend) { option ->
+                                    change {
+                                        GameSession.stop()
+                                        repository.backendChoice = option
+                                        revision++
+                                        "已保存触控后端"
+                                    }
+                                }
+                                SwitchSetting("手柄与触屏并用", remember(revision) { repository.hybridTouch },
+                                    enabled = android.os.Build.VERSION.SDK_INT >= 37 && backend != BackendChoice.ACCESSIBILITY,
+                                    detail = "实验功能 · 需 Android 17 和 Shizuku，仅用于横屏游戏") { enabled ->
+                                    change {
+                                        GameSession.stop()
+                                        repository.hybridTouch = enabled
+                                        revision++
+                                        if (enabled) "手柄与触屏并用已开启" else "手柄与触屏并用已关闭"
+                                    }
+                                }
+                                val calibration = remember(attached, revision) { repository.calibration(attached) }
+                                for (axisX in listOf(true, false)) {
+                                    SwitchSetting("反转右摇杆 ${if (axisX) "X" else "Y"} 轴",
+                                        if (axisX) calibration.invertRightX else calibration.invertRightY) { enabled ->
+                                        change {
+                                            GameSession.stop()
+                                            repository.invert(axisX, enabled)
+                                            revision++
+                                            "已保存轴向"
+                                        }
+                                    }
+                                }
+                            }
                             Tuning(profile) { left, right, leftGain, speed, tap ->
                                 change {
                                     GameSession.stop()
@@ -378,52 +420,16 @@ class MainActivity : ComponentActivity() {
                                     "已保存方案参数"
                                 }
                             }
-                            val calibration = remember(attached, revision) { repository.calibration(attached) }
-                            for (axisX in listOf(true, false)) {
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically) {
-                                    Text("反转右摇杆 ${if (axisX) "X" else "Y"} 轴")
-                                    Switch(checked = if (axisX) calibration.invertRightX else calibration.invertRightY,
-                                        onCheckedChange = { enabled ->
-                                            change {
-                                                GameSession.stop()
-                                                repository.invert(axisX, enabled)
-                                                revision++
-                                                "已保存轴向"
-                                            }
-                                        })
-                                }
-                            }
                             HorizontalDivider()
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically) {
-                                Text("手柄与触屏并用", modifier = Modifier.weight(1f))
-                                Switch(checked = remember(revision) { repository.hybridTouch },
-                                    enabled = android.os.Build.VERSION.SDK_INT >= 37 &&
-                                        backend != BackendChoice.ACCESSIBILITY,
-                                    onCheckedChange = {
-                                        change {
-                                            GameSession.stop()
-                                            repository.hybridTouch = it
-                                            revision++
-                                            if (it) "手柄与触屏并用已开启" else "手柄与触屏并用已关闭"
-                                        }
-                                    })
-                            }
-                            Text("测试功能。需要 Android 17 和 Shizuku。仅在横屏游戏控制中接收主屏触摸。",
-                                style = MaterialTheme.typography.bodySmall)
-                            HorizontalDivider()
-                            Text("游戏内悬浮显示", style = MaterialTheme.typography.titleLarge)
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically) {
-                                Text("显示键位提示")
-                                Switch(checked = remember(revision) { repository.showHints }, onCheckedChange = {
+                            Column {
+                                SectionTitle("游戏内悬浮显示")
+                                SwitchSetting("显示键位提示", remember(revision) { repository.showHints }) { enabled ->
                                     change {
-                                        repository.showHints = it
+                                        repository.showHints = enabled
                                         revision++
-                                        if (it) "键位提示已开启" else "键位提示已关闭"
+                                        if (enabled) "键位提示已开启" else "键位提示已关闭"
                                     }
-                                })
+                                }
                             }
                             OverlayOpacity(repository, revision) { hints, panel ->
                                 change {
@@ -432,7 +438,6 @@ class MainActivity : ComponentActivity() {
                                     "已保存不透明度"
                                 }
                             }
-                            HorizontalDivider()
                             HintColors(repository, revision) { key, color ->
                                 change {
                                     repository.saveHintColor(key, color)
@@ -441,10 +446,13 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                             HorizontalDivider()
-                            Text("运行日志", style = MaterialTheme.typography.titleLarge)
-                            val log by GameSession.log.collectAsState()
-                            if (log.isEmpty()) Text("暂无控制记录")
-                            log.takeLast(12).asReversed().forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
+                            var showLog by rememberSaveable { mutableStateOf(false) }
+                            SettingsLink("运行日志", expanded = showLog) { showLog = !showLog }
+                            if (showLog) {
+                                val log by GameSession.log.collectAsStateWithLifecycle()
+                                if (log.isEmpty()) Text("暂无控制记录")
+                                log.takeLast(12).asReversed().forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
+                            }
                             Text("版本 ${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodySmall)
                         }
                     }
@@ -455,16 +463,124 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ConsoleLayout(page: Page, select: (Page) -> Unit, notifications: SnackbarHostState,
+    content: @Composable (PaddingValues) -> Unit) {
+    val size = LocalWindowInfo.current.containerSize
+    val rail = with(LocalDensity.current) { size.width >= 600.dp.toPx() && size.height >= 320.dp.toPx() }
+    val icons = listOf(Icons.Filled.Home, Icons.AutoMirrored.Filled.List, Icons.Filled.Info, Icons.Filled.Settings)
+    val pageState = rememberSaveableStateHolder()
+    Row(Modifier.fillMaxSize()) {
+        if (rail) NavigationRail {
+            Page.entries.forEachIndexed { index, entry ->
+                NavigationRailItem(selected = entry == page, onClick = { select(entry) },
+                    icon = { Icon(icons[index], contentDescription = null) }, label = { Text(entry.label) })
+            }
+        }
+        Scaffold(
+            topBar = {
+                if (!rail) TopAppBar(title = { Text(if (page == Page.HOME) "安卓手柄控制台" else page.label) })
+            },
+            snackbarHost = { SnackbarHost(notifications) },
+            bottomBar = {
+                if (!rail) NavigationBar {
+                    Page.entries.forEachIndexed { index, entry ->
+                        NavigationBarItem(selected = entry == page, onClick = { select(entry) },
+                            icon = { Icon(icons[index], contentDescription = null) }, label = { Text(entry.label) })
+                    }
+                }
+            },
+        ) { padding ->
+            pageState.SaveableStateProvider(page.name) { content(padding) }
+        }
+    }
+}
+
+@Composable
+private fun RestoreAction(profile: Profile, restore: () -> Unit) {
+    var confirm by rememberSaveable(profile.id) { mutableStateOf(false) }
+    TextButton(onClick = { confirm = true }) { Text("恢复默认") }
+    if (confirm) AlertDialog(
+        onDismissRequest = { confirm = false },
+        title = { Text("恢复原始配置？") },
+        text = { Text("「${profile.name}」的触点和参数将被内置配置覆盖。") },
+        confirmButton = { TextButton(onClick = { confirm = false; restore() }) { Text("恢复") } },
+        dismissButton = { TextButton(onClick = { confirm = false }) { Text("取消") } },
+    )
+}
+
+@Composable
+private fun SectionTitle(title: String) {
+    Text(title, Modifier.semantics { heading() }.padding(vertical = 4.dp),
+        color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleSmall)
+}
+
+@Composable
+private fun SettingLabel(title: String, detail: String, modifier: Modifier) {
+    Column(modifier.padding(end = 12.dp, top = 8.dp, bottom = 8.dp)) {
+        Text(title, style = MaterialTheme.typography.bodyLarge)
+        if (detail.isNotEmpty()) Text(detail, style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun SettingsLink(title: String, detail: String = "", expanded: Boolean? = null, onClick: () -> Unit) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(role = Role.Button, onClick = onClick)
+        .semantics { if (expanded != null) stateDescription = if (expanded) "已展开" else "已收起" },
+        verticalAlignment = Alignment.CenterVertically) {
+        SettingLabel(title, detail, Modifier.weight(1f))
+        val icon = when (expanded) {
+            true -> Icons.Filled.KeyboardArrowUp
+            false -> Icons.Filled.KeyboardArrowDown
+            null -> Icons.AutoMirrored.Filled.KeyboardArrowRight
+        }
+        Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun SwitchSetting(title: String, checked: Boolean, enabled: Boolean = true, detail: String = "",
+    onChange: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+        .toggleable(checked, enabled = enabled, role = Role.Switch, onValueChange = onChange),
+        verticalAlignment = Alignment.CenterVertically) {
+        SettingLabel(title, detail, Modifier.weight(1f))
+        Switch(checked = checked, onCheckedChange = null, enabled = enabled)
+    }
+}
+
+@Composable
+private fun BackendSetting(current: BackendChoice, select: (BackendChoice) -> Unit) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    SettingsLink("默认触控后端", current.label(), expanded) { expanded = !expanded }
+    if (expanded) Column(Modifier.selectableGroup()) {
+        BackendChoice.entries.forEach { option ->
+            val selected = option == current
+            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                .selectable(selected, role = Role.RadioButton, onClick = {
+                    expanded = false
+                    if (!selected) select(option)
+                }).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                RadioButton(selected = selected, onClick = null)
+                Text(option.label(), Modifier.padding(start = 12.dp))
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Dashboard(
     profile: Profile, session: GameSnapshot, attached: InputDevice?, accessReady: Boolean,
-    accessEnabled: Boolean,
+    accessEnabled: Boolean, foregroundProtected: Boolean,
     shellReachable: Boolean, shellReady: Boolean, backend: BackendChoice,
     start: () -> Unit, edit: () -> Unit, stop: () -> Unit,
     openSettings: () -> Unit, authorize: () -> Unit,
 ) {
     val running = session.status in setOf(GameStatus.STARTING, GameStatus.READY, GameStatus.ACTIVE, GameStatus.EDITING)
+    val recovering by GameSession.recoveryInProgress.collectAsStateWithLifecycle()
     val label = if (session.status == GameStatus.STOPPED) {
         when {
             attached == null -> "未连接手柄"
@@ -474,51 +590,84 @@ private fun Dashboard(
         }
     } else session.status.label
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
-        Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(profile.name, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
-            Text("${label} · ${session.backend.ifBlank { backend.label() }}",
-                style = MaterialTheme.typography.titleMedium)
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(profile.name, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+            Text("$label · ${session.backend.ifBlank { backend.label() }}", style = MaterialTheme.typography.bodyMedium)
             if (session.detail.isNotBlank() && session.detail != profile.name) {
                 Text(session.detail, style = MaterialTheme.typography.bodyMedium)
             }
             session.viewport?.let { Text("${it.width} × ${it.height} 游戏有效区域", style = MaterialTheme.typography.bodySmall) }
         }
     }
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Button(onClick = start, enabled = !running && attached != null && accessReady &&
-            (shellReady || backend == BackendChoice.ACCESSIBILITY)) { Text("开始控制") }
-        OutlinedButton(onClick = edit, enabled = !running && accessReady) { Text("编辑触点") }
-        if (session.status != GameStatus.STOPPED) TextButton(onClick = stop) { Text("停止") }
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (!running) {
+            Button(onClick = start, enabled = !recovering && attached != null && accessReady &&
+                (shellReady || backend == BackendChoice.ACCESSIBILITY)) {
+                Text(if (session.status == GameStatus.PAUSED) "继续控制" else "开始控制")
+            }
+            OutlinedButton(onClick = edit, enabled = !recovering && accessReady) { Text("编辑触点") }
+        }
+        if (session.status != GameStatus.STOPPED) {
+            if (running) Button(onClick = stop) { Text("停止控制") }
+            else TextButton(onClick = stop) { Text("停止") }
+        }
+    }
+    HorizontalDivider()
+    Column {
+        SectionTitle("连接状态")
+        StatusRow("手柄", attached?.name ?: "未连接", attached != null)
+        StatusRow("无障碍", when {
+            recovering -> "正在恢复…"
+            accessReady && !foregroundProtected -> "已连接，前台保护未生效"
+            accessReady -> "已连接"
+            accessEnabled -> "开关已开，服务未连接"
+            else -> "未开启"
+        }, ready = accessReady && !recovering, pending = recovering) {
+            if (!accessReady && !recovering) {
+                if (shellReady) TextButton(onClick = GameSession::recoverInput) {
+                    Text(if (accessEnabled) "一键恢复" else "一键开启")
+                }
+                TextButton(onClick = openSettings) { Text("设置") }
+            }
+        }
+        if (!accessReady) {
+            Text(if (shellReady) "通过 Shizuku 仅开启或恢复本应用的手柄输入。"
+                else "请在设置中开启手柄输入，或先启动并授权 Shizuku。",
+                color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+        }
+        StatusRow("Shizuku", when {
+            shellReady -> "已授权"
+            shellReachable -> "等待授权"
+            else -> "请先启动 Shizuku"
+        }, ready = shellReady, pending = shellReachable) {
+            if (shellReachable && !shellReady) TextButton(onClick = authorize) { Text("授权") }
+        }
     }
     if (backend == BackendChoice.ACCESSIBILITY) {
         Text("无障碍注入处于兼容性验证阶段，当前设备的复合触控可能中断。",
             color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
     }
-    HorizontalDivider()
-    StatusRow("手柄", attached?.name ?: "未连接", attached != null)
-    StatusRow("无障碍", when {
-        accessReady -> "已连接"
-        accessEnabled -> "开关已开，服务未连接"
-        else -> "未开启"
-    }, accessReady)
-    if (!accessReady) OutlinedButton(onClick = openSettings) {
-        Text(if (accessEnabled) "检查无障碍连接" else "开启无障碍手柄输入")
-    }
-    StatusRow("Shizuku", when {
-        shellReady -> "已授权"
-        shellReachable -> "等待授权"
-        else -> "未启动"
-    }, shellReady)
-    if (!shellReady) OutlinedButton(onClick = authorize) { Text("授权 Shizuku") }
+}
+
+internal fun connectionDotColor(ready: Boolean, pending: Boolean) = when {
+    ready -> PanelStatus.CONTROLLING.color
+    pending -> PanelStatus.PAUSED.color
+    else -> PanelStatus.REPAIR.color
 }
 
 @Composable
-private fun StatusRow(label: String, value: String, ready: Boolean) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        val color = if (ready) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+private fun StatusRow(
+    label: String, value: String, ready: Boolean, pending: Boolean = false,
+    action: @Composable () -> Unit = {},
+) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+        val color = Color(connectionDotColor(ready, pending))
         Box(Modifier.size(8.dp).background(color, CircleShape))
-        Text(label, Modifier.padding(start = 10.dp).weight(.32f), style = MaterialTheme.typography.labelLarge)
-        Text(value, Modifier.weight(.68f), style = MaterialTheme.typography.bodyMedium)
+        Text(label, Modifier.padding(start = 12.dp, end = 8.dp).widthIn(min = 68.dp),
+            style = MaterialTheme.typography.titleSmall)
+        Text(value, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        action()
     }
 }
 
@@ -526,7 +675,7 @@ private fun StatusRow(label: String, value: String, ready: Boolean) {
 @Composable
 private fun Diagnostics(input: InputSnapshot, device: InputDevice?, profile: Profile, clock: Long) {
     Text(device?.name ?: "未连接手柄", style = MaterialTheme.typography.headlineSmall)
-    Text(if (device == null) "等待外接手柄" else "设备 ID ${device.id} · ${input.source.ifBlank { "等待事件" }}")
+    if (device != null) Text("设备 ID ${device.id} · ${input.source.ifBlank { "等待事件" }}")
     if (input.lastMs > 0) Text("最近输入 ${(clock - input.lastMs).coerceAtLeast(0)} ms 前",
         style = MaterialTheme.typography.bodySmall)
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
@@ -571,33 +720,51 @@ private fun Stick(label: String, point: Point, deadzone: Float) {
 
 @Composable
 private fun Tuning(profile: Profile, save: (Float, Float, Float, Float, Float) -> Unit) {
-    var left by remember(profile.id, profile.revision) { mutableStateOf(profile.parameters.leftDeadzone) }
-    var right by remember(profile.id, profile.revision) { mutableStateOf(profile.parameters.rightDeadzone) }
-    var leftGain by remember(profile.id, profile.revision) { mutableStateOf(profile.parameters.leftSensitivity) }
-    var speed by remember(profile.id, profile.revision) { mutableStateOf(profile.parameters.cameraSpeed) }
-    var tap by remember(profile.id, profile.revision) { mutableStateOf(profile.parameters.tapMs.toFloat()) }
-    Text("左摇杆死区 ${decimal(left)}")
-    Slider(left, { left = it }, valueRange = 0f.. .4f)
-    Text("右摇杆死区 ${decimal(right)}")
-    Slider(right, { right = it }, valueRange = 0f.. .4f)
-    Text("左摇杆灵敏度 ${(leftGain * 100).toInt()}%")
-    Slider(leftGain, { leftGain = it }, valueRange = .5f..2f)
-    Text("右摇杆灵敏度 ${(speed / 8f).toInt()}% · ${speed.toInt()} px/s")
-    Slider(speed, { speed = it }, valueRange = 50f..4000f)
-    Text("点击时长 ${tap.toInt()} ms")
-    Slider(tap, { tap = it }, valueRange = 24f..150f)
-    Button(onClick = { save(left, right, leftGain, speed, tap) }) { Text("保存方案参数") }
+    var left by remember(profile.id, profile.revision) { mutableFloatStateOf(profile.parameters.leftDeadzone) }
+    var right by remember(profile.id, profile.revision) { mutableFloatStateOf(profile.parameters.rightDeadzone) }
+    var leftGain by remember(profile.id, profile.revision) { mutableFloatStateOf(profile.parameters.leftSensitivity) }
+    var speed by remember(profile.id, profile.revision) { mutableFloatStateOf(profile.parameters.cameraSpeed) }
+    var tap by remember(profile.id, profile.revision) { mutableFloatStateOf(profile.parameters.tapMs.toFloat()) }
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    SettingsLink("方案参数", profile.name, expanded) { expanded = !expanded }
+    if (!expanded) return
+    Column {
+        SettingSlider("左摇杆死区", decimal(left), left, 0f.. .4f) { left = it }
+        SettingSlider("右摇杆死区", decimal(right), right, 0f.. .4f) { right = it }
+        SettingSlider("左摇杆灵敏度", "${(leftGain * 100).toInt()}%", leftGain, .5f..2f) { leftGain = it }
+        SettingSlider("右摇杆灵敏度", "${(speed / 8f).toInt()}% · ${speed.toInt()} px/s", speed, 50f..4000f) { speed = it }
+        SettingSlider("点击时长", "${tap.toInt()} ms", tap, 24f..150f) { tap = it }
+        Button(onClick = { save(left, right, leftGain, speed, tap) }) { Text("保存方案参数") }
+    }
+}
+
+@Composable
+private fun SettingSlider(title: String, value: String, position: Float, range: ClosedFloatingPointRange<Float>,
+    update: (Float) -> Unit) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+        Text(value, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+    }
+    Slider(position, update, valueRange = range, modifier = Modifier.semantics {
+        contentDescription = title
+        stateDescription = value
+    })
 }
 
 @Composable
 private fun OverlayOpacity(repository: ProfileRepository, revision: Int, save: (Float, Float) -> Unit) {
-    var hints by remember(revision) { mutableStateOf(repository.hintOpacity) }
-    var panel by remember(revision) { mutableStateOf(repository.panelOpacity) }
-    Text("键位提示不透明度 ${(hints * 100).toInt()}%")
-    Slider(hints, { hints = it }, valueRange = .15f..1f)
-    Text("悬浮条不透明度 ${(panel * 100).toInt()}%")
-    Slider(panel, { panel = it }, valueRange = .35f..1f)
-    Button(onClick = { save(hints, panel) }) { Text("保存不透明度") }
+    var hints by remember(revision) { mutableFloatStateOf(repository.hintOpacity) }
+    var panel by remember(revision) { mutableFloatStateOf(repository.panelOpacity) }
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    SettingsLink("不透明度", "键位提示 ${(hints * 100).toInt()}% · 悬浮条 ${(panel * 100).toInt()}%", expanded) {
+        expanded = !expanded
+    }
+    if (!expanded) return
+    Column {
+        SettingSlider("键位提示", "${(hints * 100).toInt()}%", hints, .15f..1f) { hints = it }
+        SettingSlider("悬浮条", "${(panel * 100).toInt()}%", panel, .35f..1f) { panel = it }
+        Button(onClick = { save(hints, panel) }) { Text("保存不透明度") }
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -605,10 +772,10 @@ private fun OverlayOpacity(repository: ProfileRepository, revision: Int, save: (
 private fun HintColors(repository: ProfileRepository, revision: Int, save: (HintKey, Int?) -> Unit) {
     var visible by rememberSaveable { mutableStateOf(false) }
     var selected by rememberSaveable { mutableStateOf<HintKey?>(null) }
-    OutlinedButton(onClick = {
+    SettingsLink("其他按键配色") {
         selected = null
         visible = true
-    }) { Text("其他按键配色") }
+    }
     if (!visible) return
     val key = selected
     if (key == null) {
@@ -616,11 +783,11 @@ private fun HintColors(repository: ProfileRepository, revision: Int, save: (Hint
             onDismissRequest = { visible = false },
             title = { Text("选择按键") },
             text = {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp),
+                FlowRow(Modifier.verticalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     HintKey.entries.filter { !it.fixed }.forEach { item ->
                         val color = remember(item, revision) { repository.hintColor(item) }
-                        OutlinedButton(onClick = { selected = item }) {
+                        TextButton(onClick = { selected = item }) {
                             Box(Modifier.size(9.dp).background(Color(color), CircleShape))
                             Text(item.label, Modifier.padding(start = 7.dp))
                         }
@@ -642,9 +809,9 @@ private fun HintColors(repository: ProfileRepository, revision: Int, save: (Hint
         onDismissRequest = { selected = null },
         title = { Text("${key.label} 配色") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 OutlinedTextField(raw, { raw = it.take(8) }, singleLine = true,
-                    label = { Text("颜色值 #RRGGBB") })
+                    isError = color == null, label = { Text("颜色值 #RRGGBB") })
                 if (color != null) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(Modifier.size(22.dp).background(Color(color), CircleShape))
@@ -658,7 +825,7 @@ private fun HintColors(repository: ProfileRepository, revision: Int, save: (Hint
             }
         },
         confirmButton = {
-            Button(enabled = color != null, onClick = {
+            TextButton(enabled = color != null, onClick = {
                 if (color != null) save(key, color)
                 selected = null
             }) { Text("保存颜色") }

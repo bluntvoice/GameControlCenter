@@ -23,6 +23,11 @@ class MappingEngine(
     private var previous = emptySet<Button>()
     private val started = mutableMapOf<Button, Long>()
     private val pulses = mutableMapOf<Button, Pulse>()
+    // Keep continuous controls first at the pointer limit. Geometry is fixed for this session.
+    private val bindings = profile.mappings.sortedBy { it.button != null }
+        .map { it to viewport.pixel(it.point) }
+    private val aimMappings = profile.mappings.filter { it.action == Action.AIM }
+    private val aimOrder = compareBy<Mapping>({ started.getValue(requireNotNull(it.button)) }, { it.button })
     private var cameraPoint: Point? = null
     private var lastMs: Long? = null
 
@@ -40,12 +45,15 @@ class MappingEngine(
         val dt = lastMs?.let { (now - it).coerceIn(0, 30) / 1000f } ?: 0f
         lastMs = now
         val parameters = profile.parameters
-        blocked.retainAll(input.buttons)
-        val buttons = input.buttons - blocked
-        val down = buttons - previous
-        down.forEach { started[it] = now }
-        (previous - buttons).forEach(started::remove)
-        previous = buttons
+        if (blocked.isNotEmpty()) blocked.retainAll(input.buttons)
+        val buttons = if (blocked.isEmpty()) input.buttons else input.buttons - blocked
+        val changed = buttons != previous
+        val down = if (changed) buttons - previous else emptySet()
+        if (changed) {
+            down.forEach { started[it] = now }
+            for (button in previous) if (button !in buttons) started.remove(button)
+            previous = buttons.toSet()
+        }
         val leftAxis = recenter(input.left, calibration.leftCenter).radial(parameters.leftDeadzone)
         val gain = minOf(parameters.leftSensitivity, 1f / hypot(leftAxis.x, leftAxis.y))
         val left = Point(leftAxis.x * gain, leftAxis.y * gain)
@@ -54,13 +62,12 @@ class MappingEngine(
             rawRight.x * if (calibration.invertRightX) -1 else 1,
             rawRight.y * if (calibration.invertRightY) -1 else 1,
         ).radial(parameters.rightDeadzone, parameters.rightCurve)
-        val aim = profile.mappings.filter { it.action == Action.AIM && it.button in buttons }
-            .maxWithOrNull(compareBy({ started.getValue(requireNotNull(it.button)) }, { it.button }))
+        var aim: Mapping? = null
+        for (candidate in aimMappings) {
+            if (candidate.button in buttons && (aim == null || aimOrder.compare(candidate, aim) > 0)) aim = candidate
+        }
         val contacts = mutableListOf<Contact>()
-        // Keep both continuous controls ahead of new button presses when the platform's pointer limit is reached.
-        val ordered = profile.mappings.sortedBy { it.button != null }
-        for (mapping in ordered) {
-            val anchor = viewport.pixel(mapping.point)
+        for ((mapping, anchor) in bindings) {
             val button = mapping.button
             val point = when (mapping.action) {
                 Action.JOYSTICK -> if (left == Point.Zero) null else {
@@ -81,9 +88,9 @@ class MappingEngine(
                     offset(anchor, right.x * mapping.radius * viewport.scale, right.y * mapping.radius * viewport.scale)
                 } else if (button in buttons) anchor else null
             }
-            point?.let { contacts.add(Contact(mapping.id, it, anchor)) }
+            if (point != null && contacts.size < PointerStream.LIMIT) contacts.add(Contact(mapping.id, point, anchor))
         }
-        return contacts.take(PointerStream.LIMIT)
+        return contacts
     }
 
     private fun tap(button: Button, pressed: Boolean, now: Long, duration: Long): Boolean {

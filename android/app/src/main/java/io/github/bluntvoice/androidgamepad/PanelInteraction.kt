@@ -39,10 +39,15 @@ internal class PanelContactGuard {
     private val blocked = mutableSetOf<String>()
 
     fun filter(contacts: List<Contact>, covered: (Contact) -> Boolean): List<Contact> {
-        if (blocked.isNotEmpty()) blocked.retainAll(contacts.map(Contact::id).toSet())
-        return contacts.filterNot { contact ->
-            contact.id in blocked || covered(contact).also { if (it) blocked.add(contact.id) }
+        if (contacts.isEmpty()) {
+            blocked.clear()
+            return contacts
         }
+        if (blocked.isNotEmpty()) blocked.removeAll { id -> contacts.none { it.id == id } }
+        for (contact in contacts) {
+            if (contact.id !in blocked && covered(contact)) blocked.add(contact.id)
+        }
+        return if (blocked.isEmpty()) contacts else contacts.filterNot { it.id in blocked }
     }
 
     fun reset() = blocked.clear()

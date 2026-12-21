@@ -11,6 +11,7 @@ import android.os.Binder
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import rikka.shizuku.Shizuku
 import java.util.concurrent.Executors
 import kotlin.math.roundToInt
@@ -38,7 +39,7 @@ class AccessibilityTouchBackend(
     override fun frame(contacts: List<Contact>) {
         if (closed || stopping != null) return
         val tail = queue.lastOrNull()
-        if (tail != null && tail.map(Contact::id) == contacts.map(Contact::id)) queue.removeLast()
+        if (tail != null && samePointers(tail, contacts)) queue.removeLast()
         queue.addLast(contacts)
         if (queue.size > 32) {
             onFailure("无障碍触点队列超限")
@@ -145,15 +146,18 @@ object ShellConnection {
     private val handler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
     private val owner = Binder()
-    private var attempt = 0
+    private var activeConnection: TouchConnection? = null
     private var target: ShizukuTouchBackend? = null
-    private var args: Shizuku.UserServiceArgs? = null
     private var boundService: ITouchService? = null
     var status = "等待 Shizuku"
         private set
 
+    fun authorized() = runCatching {
+        Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+    }.getOrDefault(false)
+
     fun available() = runCatching {
-        Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+        Shizuku.pingBinder() && authorized()
     }.getOrDefault(false)
 
     fun backend(
@@ -196,30 +200,77 @@ object ShellConnection {
             return
         }
 
-        val token = ++attempt
         val serviceArgs = Shizuku.UserServiceArgs(ComponentName(context, ShellTouchService::class.java))
-            .daemon(false).processNameSuffix("gamepad_touch").version(3)
-        args = serviceArgs
-        status = "正在连接 Shizuku UserService"
-        val connection = object : ServiceConnection {
-            override fun onServiceConnected(name: ComponentName, binder: IBinder) {
-                if (token != attempt || target !== candidate || boundService != null) return
-                val service = ITouchService.Stub.asInterface(binder)
-                boundService = service
-                open(service)
+            .daemon(false).processNameSuffix("gamepad_touch").version(5)
+        fun bind(retry: Boolean) {
+            if (target !== candidate) return
+            status = if (retry) "正在重新连接 Shizuku UserService" else "正在连接 Shizuku UserService"
+            val connection = TouchConnection(serviceArgs, ::open) { message ->
+                if (retry || !available()) {
+                    fail(message)
+                } else {
+                    // No open() was issued on this connection. Never replay a live session.
+                    val old = activeConnection
+                    activeConnection = null
+                    old?.unbind()
+                    handler.postDelayed({ bind(true) }, 250)
+                }
             }
-
-            override fun onServiceDisconnected(name: ComponentName) {
-                if (token == attempt) lost("Shizuku UserService 已断开")
-            }
+            activeConnection = connection
+            connection.bind()
         }
-        activeConnection = connection
-        runCatching { Shizuku.bindUserService(serviceArgs, connection) }.onFailure {
-            fail("无法绑定 Shizuku UserService：${it.message}")
-        }
+        bind(false)
     }
 
-    private var activeConnection: ServiceConnection? = null
+    private class TouchConnection(
+        private val args: Shizuku.UserServiceArgs,
+        private val open: (ITouchService) -> Unit,
+        private val failedToBind: (String) -> Unit,
+    ) : ServiceConnection, IBinder.DeathRecipient {
+        private var remote: IBinder? = null
+        private val timeout = Runnable { disconnected("Shizuku 触控服务绑定超时") }
+
+        fun bind() {
+            handler.postDelayed(timeout, 2500)
+            runCatching { Shizuku.bindUserService(args, this) }.onFailure {
+                disconnected("无法绑定 Shizuku 触控服务：${it.message}")
+            }
+        }
+
+        override fun onServiceConnected(name: ComponentName, binder: IBinder) {
+            if (activeConnection !== this || remote != null) return
+            handler.removeCallbacks(timeout)
+            try {
+                binder.linkToDeath(this, 0)
+            } catch (_: android.os.RemoteException) {
+                disconnected("Shizuku 触控进程启动时已退出")
+                return
+            }
+            remote = binder
+            val service = ITouchService.Stub.asInterface(binder)
+            boundService = service
+            open(service)
+        }
+
+        override fun binderDied() {
+            handler.post { disconnected("Shizuku 触控进程已退出") }
+        }
+
+        override fun onServiceDisconnected(name: ComponentName) = disconnected("Shizuku 触控服务已断开")
+        override fun onBindingDied(name: ComponentName) = disconnected("Shizuku 触控绑定失效")
+        override fun onNullBinding(name: ComponentName) = disconnected("Shizuku 未返回触控服务")
+
+        private fun disconnected(message: String) {
+            if (activeConnection !== this) return
+            if (remote == null) failedToBind(message) else lost(message)
+        }
+
+        fun unbind() {
+            handler.removeCallbacks(timeout)
+            remote?.let { runCatching { it.unlinkToDeath(this, 0) } }
+            runCatching { Shizuku.unbindUserService(args, this, true) }
+        }
+    }
 
     fun lost(message: String) {
         status = message
@@ -251,22 +302,29 @@ object ShellConnection {
     }
 
     fun close(done: (String?) -> Unit) {
-        ++attempt
         val old = target
-        val oldArgs = args
         val oldConnection = activeConnection
         target = null
-        args = null
         activeConnection = null
         boundService = null
         fun finish(error: String?) {
-            if (oldArgs != null && oldConnection != null) {
-                runCatching { Shizuku.unbindUserService(oldArgs, oldConnection, true) }
-            }
+            oldConnection?.unbind()
             status = error ?: "Shizuku 会话已关闭"
             done(error)
         }
         if (old == null) finish(null) else old.stop(::finish)
+    }
+}
+
+// Keep the shell's 1200 ms watchdog alive without sending 60+ empty binder calls per second.
+internal class IdleFrameGate {
+    private var lastEmpty: Long? = null
+
+    fun shouldSend(empty: Boolean, now: Long): Boolean {
+        val previous = lastEmpty
+        if (empty && previous != null && now - previous < 300L) return false
+        lastEmpty = if (empty) now else null
+        return true
     }
 }
 
@@ -279,7 +337,8 @@ private class ShizukuTouchBackend(
 ) : TouchBackend {
     private val queue = ArrayDeque<List<Contact>>()
     private var service: ITouchService? = null
-    private var busy = false
+    private val idle = IdleFrameGate()
+    private val delivery = FrameDelivery()
     private var closing = false
     private var failed = false
     var isReady = false
@@ -298,7 +357,14 @@ private class ShizukuTouchBackend(
 
     override fun frame(contacts: List<Contact>) {
         if (closing || failed) return
-        if (queue.lastOrNull()?.map(Contact::id) == contacts.map(Contact::id)) queue.removeLast()
+        val now = SystemClock.uptimeMillis()
+        if (delivery.expired(now)) {
+            connectionLost("Shizuku 触控回执超时，已暂停")
+            return
+        }
+        if (!idle.shouldSend(contacts.isEmpty(), now)) return
+        val last = queue.lastOrNull()
+        if (last != null && samePointers(last, contacts)) queue.removeLast()
         queue.addLast(contacts)
         if (queue.size > 32) {
             connectionLost("Shizuku 触点队列超限")
@@ -308,7 +374,7 @@ private class ShizukuTouchBackend(
     }
 
     fun connectionLost(message: String) {
-        if (failed) return
+        if (closing || failed) return
         failed = true
         queue.clear()
         onFailure(message)
@@ -316,19 +382,28 @@ private class ShizukuTouchBackend(
 
     private fun drain() {
         val remote = service ?: return
-        if (busy || closing || queue.isEmpty()) return
-        busy = true
+        if (delivery.pending || closing || failed || queue.isEmpty()) return
+        delivery.start(SystemClock.uptimeMillis())
         val contacts = queue.removeFirst()
-        val ids = contacts.map(Contact::id).toTypedArray()
-        val coordinates = contacts.flatMap { listOf(it.point.x, it.point.y, it.anchor.x, it.anchor.y) }.toFloatArray()
+        val ids = Array(contacts.size) { contacts[it].id }
+        val coordinates = FloatArray(contacts.size * 4)
+        for (i in contacts.indices) {
+            val contact = contacts[i]
+            coordinates[i * 4] = contact.point.x
+            coordinates[i * 4 + 1] = contact.point.y
+            coordinates[i * 4 + 2] = contact.anchor.x
+            coordinates[i * 4 + 3] = contact.anchor.y
+        }
         worker.execute {
             val error = call { remote.frame(ids, coordinates) }
+            val completedAt = SystemClock.uptimeMillis()
             handler.post {
-                busy = false
-                if (error != null && !closing) {
-                    connectionLost(error)
+                val timely = delivery.complete(completedAt)
+                if (closing || failed) return@post
+                if (error != null || !timely) {
+                    connectionLost(error ?: "Shizuku 触控回执超时，已暂停")
                 } else {
-                    if (!closing && contacts.isNotEmpty()) onAccepted()
+                    if (contacts.isNotEmpty()) onAccepted()
                     drain()
                 }
             }

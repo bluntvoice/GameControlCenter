@@ -11,11 +11,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -42,6 +44,7 @@ import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 
@@ -78,7 +81,8 @@ internal fun ProfileOrderList(
     var drag by remember(ids) { mutableStateOf<ProfileDrag?>(null) }
     var displacement by remember(ids) { mutableFloatStateOf(0f) }
     val density = LocalDensity.current
-    val spacing = with(density) { 14.dp.roundToPx() }
+    val rowGap = 8.dp
+    val spacing = with(density) { rowGap.roundToPx() }
     val edge = with(density) { 52.dp.toPx() }
     val scrollStep = with(density) { 12.dp.toPx() }
     val elevation = with(density) { 8.dp.toPx() }
@@ -105,7 +109,7 @@ internal fun ProfileOrderList(
         }
     }
 
-    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+    Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(rowGap)) {
         profiles.forEachIndexed { index, item ->
             key(item.id) {
                 val active = drag
@@ -121,7 +125,8 @@ internal fun ProfileOrderList(
                 }
                 Card(
                     onClick = { if (drag == null) select(item) },
-                    modifier = Modifier.onSizeChanged { heights[item.id] = it.height }
+                    modifier = Modifier.semantics { selected = item.id == selectedId }
+                        .onSizeChanged { heights[item.id] = it.height }
                         .zIndex(if (moving) 1f else 0f)
                         .graphicsLayer {
                             translationY = shift
@@ -131,18 +136,21 @@ internal fun ProfileOrderList(
                     colors = CardDefaults.cardColors(containerColor = if (item.id == selectedId)
                         MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow),
                 ) {
-                    Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                        RadioButton(selected = item.id == selectedId, onClick = null)
+                    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(selected = item.id == selectedId, onClick = null,
+                            colors = RadioButtonDefaults.colors(selectedColor = MaterialTheme.colorScheme.onSecondaryContainer))
                         Column(Modifier.weight(1f).padding(start = 10.dp),
                             verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             Text(item.name, style = MaterialTheme.typography.titleMedium)
-                            Text("${item.mappings.size} 个按键与摇杆 · 修订 ${item.revision}" +
-                                if (item.unconvertedCount > 0) " · ${item.unconvertedCount} 个节点待映射" else "",
+                            Text("${item.mappings.size} 项映射 · 修订 ${item.revision}" +
+                                if (item.unconvertedCount > 0) " · ${item.unconvertedCount} 项待映射" else "",
                                 style = MaterialTheme.typography.bodySmall)
                         }
                         if (ids.size > 1) {
                             var handleTop by remember { mutableFloatStateOf(0f) }
-                            val tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            val tint = if (item.id == selectedId) MaterialTheme.colorScheme.onSecondaryContainer
+                                else MaterialTheme.colorScheme.onSurfaceVariant
                             Box(Modifier.size(48.dp)
                                 .onGloballyPositioned { handleTop = it.positionInRoot().y }
                                 .semantics {

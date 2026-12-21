@@ -12,6 +12,8 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.hardware.input.InputManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.util.Log
 import android.view.Display
@@ -23,16 +25,50 @@ import android.view.accessibility.AccessibilityManager
 
 class ControllerService : AccessibilityService() {
     private val consumed = mutableSetOf<Pair<Int, Int>>()
-    private var capturing = false
-    private var capturingScreen = false
+    private val binding = InputBinding(::configure)
+    private val capturing get() = binding.current.joystick
+    private val capturingScreen get() = binding.current.screen
+    private val main = Handler(Looper.getMainLooper())
+    private var retries = 0
+    private var nextRecovery = 0L
+    private val retry = Runnable {
+        if (GameSession.service === this) {
+            checkConnection()
+            keepInputServiceInForeground()
+        }
+    }
     private var inForeground = false
+    internal var overlay: GameOverlay? = null
+        private set
+    internal val protectedInForeground get() = inForeground
+    internal val ready get() = GameSession.service === this && binding.ready
 
     override fun onServiceConnected() {
-        ProbeRuntime.initialize(this)
-        ProbeRuntime.service = this
-        GameSession.serviceConnected(this)
-        capture(false)
+        super.onServiceConnected()
+        val previous = GameSession.service
+        if (previous !== this) {
+            previous?.disconnect()
+            ProbeRuntime.initialize(application)
+            GameSession.serviceConnected(this)
+            overlay = GameOverlay(this, GameSession.repository)
+        }
+        retries = 0
+        checkConnection()
         keepInputServiceInForeground()
+    }
+
+    private fun retryLater() {
+        if (GameSession.service !== this || main.hasCallbacks(retry) || retries >= RETRY_MS.size) return
+        main.postDelayed(retry, RETRY_MS[retries++])
+    }
+
+    // After the short retry sequence, use actual availability events instead of an idle timer.
+    internal fun recoverIfNeeded() {
+        if (GameSession.service !== this || (ready && inForeground) || main.hasCallbacks(retry)) return
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now < nextRecovery) return
+        nextRecovery = now + 15_000L
+        main.post(retry)
     }
 
     internal fun keepInputServiceInForeground() {
@@ -57,31 +93,72 @@ class ControllerService : AccessibilityService() {
                 .build()
             startForeground(INPUT_NOTIFICATION, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
             inForeground = true
+            if (ready) retries = 0
             Log.i(TAG, "Input service promoted to foreground")
         } catch (failure: IllegalStateException) {
-            Log.w(TAG, "Foreground protection unavailable; will retry when the console resumes", failure)
+            Log.w(TAG, "Foreground protection unavailable", failure)
+            retryLater()
         } catch (failure: SecurityException) {
             Log.w(TAG, "Foreground protection denied", failure)
         }
     }
 
-    fun capture(enabled: Boolean, screen: Boolean = false) {
-        capturing = enabled
-        capturingScreen = enabled && screen
-        val info = serviceInfo ?: return
-        val joystickSource = if (enabled) InputDevice.SOURCE_JOYSTICK else 0
-        val screenSource = if (capturingScreen) InputDevice.SOURCE_TOUCHSCREEN else 0
-        info.setMotionEventSources(joystickSource or screenSource)
-        val flag = AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
-        info.flags = if (enabled || consumed.isNotEmpty()) info.flags or flag else info.flags and flag.inv()
-        serviceInfo = info
+    private fun readInfo() = try {
+        serviceInfo
+    } catch (failure: RuntimeException) {
+        Log.w(TAG, "Cannot query accessibility connection", failure)
+        null
+    }
+
+    private fun AccessibilityServiceInfo.matches(config: CaptureConfig) =
+        config.matches(motionEventSources, flags and FILTER_KEYS != 0)
+
+    private fun configure(config: CaptureConfig): Boolean {
+        val info = readInfo() ?: return false
+        if (info.matches(config)) return true
+        return try {
+            info.setMotionEventSources(config.sources)
+            info.flags = if (config.filterKeys) info.flags or FILTER_KEYS else info.flags and FILTER_KEYS.inv()
+            serviceInfo = info
+            readInfo()?.matches(config) == true
+        } catch (failure: RuntimeException) {
+            Log.w(TAG, "Cannot configure accessibility input", failure)
+            false
+        }
+    }
+
+    internal fun checkConnection(): Boolean {
+        if (GameSession.service !== this) return false
+        val wasReady = ready
+        val matches = readInfo()?.matches(binding.current) == true
+        if (!binding.verify(matches)) {
+            if (wasReady) {
+                GameSession.inputUnavailable()
+                if (ProbeRuntime.hasSession) ProbeRuntime.stop("无障碍输入不可用")
+            }
+            retryLater()
+            return false
+        }
+        GameSession.inputRestored()
+        if (inForeground) retries = 0
+        return true
+    }
+
+    fun capture(enabled: Boolean, screen: Boolean = false): Boolean {
+        if (GameSession.service !== this) return false
+        val request = CaptureConfig(enabled, enabled && screen, enabled || consumed.isNotEmpty())
+        if (binding.apply(request)) return true
+        Log.w(TAG, "Input configuration not confirmed: $request")
+        retryLater()
+        return false
     }
 
     fun forgetDevice(deviceId: Int) {
-        if (consumed.removeAll { it.first == deviceId }) capture(capturing, capturingScreen)
+        if (consumed.removeAll { it.first == deviceId } && !capturing) capture(false)
     }
 
     override fun onKeyEvent(event: KeyEvent): Boolean {
+        if (GameSession.service !== this) return false
         val id = event.deviceId to event.keyCode
         val wasConsumed = id in consumed
         val game = capturing && GameSession.accepts(event.deviceId)
@@ -103,7 +180,7 @@ class ControllerService : AccessibilityService() {
     }
 
     override fun onMotionEvent(event: MotionEvent) {
-        if (!capturing) return
+        if (!ready || !capturing) return
         if (capturingScreen && event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)) {
             if (event.deviceId <= 0) return
             val device = event.device
@@ -119,13 +196,16 @@ class ControllerService : AccessibilityService() {
         else if (ProbeRuntime.accepts(event.deviceId)) ProbeRuntime.motion(event, "AccessibilityService")
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent) = GameSession.windowChanged()
+    override fun onAccessibilityEvent(event: AccessibilityEvent) {
+        recoverIfNeeded()
+        if (ready) GameSession.windowChanged()
+    }
 
     override fun onInterrupt() {
-        if (ProbeRuntime.hasSession) ProbeRuntime.stop("无障碍服务中断")
-        if (GameSession.state.value.status != GameStatus.STOPPED) {
-            GameSession.stop("无障碍服务中断", GameStatus.ERROR)
-        }
+        // Android interrupts feedback independently of the service binding.
+        if (GameSession.service !== this) return
+        GameSession.clearFeedback()
+        checkConnection()
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
@@ -142,6 +222,8 @@ class ControllerService : AccessibilityService() {
         private const val TAG = "GamepadInputService"
         private const val INPUT_CHANNEL = "gamepad-input"
         private const val INPUT_NOTIFICATION = 401
+        private const val FILTER_KEYS = AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
+        private val RETRY_MS = longArrayOf(250, 1_000, 3_000, 8_000)
 
         internal fun isEnabledInSettings(context: Context): Boolean {
             val component = ComponentName(context, ControllerService::class.java)
@@ -169,14 +251,20 @@ class ControllerService : AccessibilityService() {
     }
 
     private fun disconnect() {
-        if (ProbeRuntime.service === this) {
-            if (ProbeRuntime.hasSession) ProbeRuntime.stop("无障碍服务已断开")
-            ProbeRuntime.service = null
-        }
-        GameSession.serviceDisconnected(this)
-        if (inForeground) {
-            inForeground = false
-            stopForeground(STOP_FOREGROUND_REMOVE)
+        consumed.clear()
+        try {
+            if (GameSession.service === this && ProbeRuntime.hasSession) {
+                ProbeRuntime.stop("无障碍服务已断开")
+            }
+        } finally {
+            GameSession.serviceDisconnected(this)
+            main.removeCallbacks(retry)
+            overlay?.clear()
+            overlay = null
+            if (inForeground) {
+                inForeground = false
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            }
         }
     }
 }

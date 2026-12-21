@@ -1,7 +1,7 @@
 package io.github.bluntvoice.androidgamepad
 
+import android.app.Application
 import android.app.KeyguardManager
-import android.content.Context
 import android.graphics.Rect
 import android.hardware.input.InputManager
 import android.os.Handler
@@ -16,8 +16,11 @@ import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.Toast
+import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import java.lang.ref.WeakReference
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -25,6 +28,17 @@ import java.util.Locale
 enum class GameStatus(val label: String) {
     STOPPED("已停止"), WAITING("等待游戏"), STARTING("服务准备中"), READY("可以控制"),
     ACTIVE("控制中"), PAUSED("已暂停"), EDITING("编辑中"), ERROR("控制异常"),
+}
+
+internal enum class PanelStatus(val color: Int) {
+    CONTROLLING(0xFF4ADE80.toInt()), PAUSED(0xFFFACC15.toInt()), REPAIR(0xFFFF5252.toInt()),
+}
+
+internal fun GameStatus.panelStatus(connected: Boolean) = when {
+    !connected -> PanelStatus.REPAIR
+    this == GameStatus.READY || this == GameStatus.ACTIVE -> PanelStatus.CONTROLLING
+    this == GameStatus.PAUSED -> PanelStatus.PAUSED
+    else -> PanelStatus.REPAIR
 }
 
 data class GameSnapshot(val status: GameStatus = GameStatus.STOPPED, val detail: String = "",
@@ -45,12 +59,17 @@ object GameSession : InputManager.InputDeviceListener {
     val log = mutableLog.asStateFlow()
     private val controller = ControllerInput()
     private val panelContacts = PanelContactGuard()
-    private lateinit var app: Context
+    private lateinit var app: Application
     lateinit var repository: ProfileRepository
         private set
-    var service: ControllerService? = null
-        private set
-    private var overlay: GameOverlay? = null
+    // Android owns the bound service. The session must not keep its window context alive.
+    private var boundService = WeakReference<ControllerService>(null)
+    val service: ControllerService? get() = boundService.get()
+    private val overlay get() = service?.overlay
+    private val disconnectedDot = DisconnectedDot()
+    private val recoveryScope = MainScope()
+    private val recovering = MutableStateFlow(false)
+    internal val recoveryInProgress = recovering.asStateFlow()
     private var profile: Profile? = null
     private var noticeTarget: Profile? = null
     private var switchingTo: Profile? = null
@@ -68,49 +87,118 @@ object GameSession : InputManager.InputDeviceListener {
     private var shellBacked = false
     private var screenContacts: ScreenContacts? = null
     private var releasing = false
+    private val slowRelease = Runnable {
+        if (releasing) {
+            val message = "仍在等待触点释放，请勿重复启动。若持续无响应，请检查 Shizuku"
+            publish(GameStatus.PAUSED, message)
+            toast(message)
+        }
+    }
     private var stopAfterRelease = false
     private var observing = false
+    private var waitingForInput = false
     private var lastHealthCheck = 0L
+    private var pausedConnection: Boolean? = null
     private var lastTargetCheck = 0L
     private var hadContacts = false
     private var lastInputLog = 0L
     private val observer = object : Runnable {
         override fun run() {
             if (!observing) return
-            observeWindow()
-            if (observing) main.postDelayed(this, 120L)
+            val now = SystemClock.uptimeMillis()
+            if (now - lastHealthCheck >= 750) {
+                lastHealthCheck = now
+                pausedConnection = null
+                if (service?.checkConnection() == true && backend != null && shellBacked &&
+                    !ShellConnection.available()) {
+                    stop("Shizuku 停止或权限已撤销", GameStatus.ERROR)
+                }
+            }
+            if (observing) observeWindow()
+            if (observing && !main.hasCallbacks(this)) {
+                main.postDelayed(this, if (state.value.status in ACTIVE_STATES) 120L else 450L)
+            }
         }
     }
 
-    fun initialize(context: Context) {
+    fun initialize(application: Application) {
         if (::app.isInitialized) return
-        app = context.applicationContext
+        app = application
         repository = ProfileRepository(app)
         app.getSystemService(InputManager::class.java).registerInputDeviceListener(this, main)
     }
 
     fun serviceConnected(value: ControllerService) {
-        initialize(value)
-        service = value
-        overlay = GameOverlay(value, repository)
+        initialize(value.application)
+        boundService = WeakReference(value)
+    }
+
+    /** Only called by a user click, never by the session observer or a service callback. */
+    internal fun recoverInput() {
+        if (recovering.value) return
+        if (releasing || backend != null || ProbeRuntime.hasSession || state.value.status in ACTIVE_STATES) {
+            toast("请先等待控制会话结束")
+            return
+        }
+        recovering.value = true
+        disconnectedDot.setRecovering(true)
+        recoveryScope.launch {
+            val error = try {
+                AccessRecovery.recover(app)
+            } catch (failure: Exception) {
+                Log.w(TAG, "Recovery failed: ${failure.javaClass.simpleName}")
+                "恢复失败，请检查 Shizuku 和无障碍设置"
+            } finally {
+                recovering.value = false
+                disconnectedDot.setRecovering(false)
+            }
+            Log.i(TAG, "input_recovery ready=${error == null} paused=${state.value.status == GameStatus.PAUSED}")
+            toast(error ?: if (profile != null) "无障碍已连接，请点继续" else "无障碍已连接")
+            if (error != null && ShellConnection.available() && service?.ready != true) {
+                AccessRecovery.openSettings(app)
+            }
+        }
     }
 
     fun serviceDisconnected(value: ControllerService) {
         if (service !== value) return
         value.capture(false)
-        service = null
-        profile = null
+        boundService.clear()
+        inputUnavailable(value.overlay)
+    }
+
+    internal fun inputUnavailable(previous: GameOverlay? = overlay) {
         stopObserver()
-        stop("无障碍服务已断开", GameStatus.ERROR)
-        overlay?.clear()
-        overlay = null
+        val bounds = previous?.statusDotBounds
+        previous?.clear()
         noticeTarget = null
-        service = null
+        if (profile == null) return
+        waitingForInput = true
+        if (state.value.status != GameStatus.ERROR || backend != null) {
+            stop("无障碍连接中断，等待重新连接", GameStatus.PAUSED)
+        }
+        if (waitingForInput && bounds != null) disconnectedDot.show(app, bounds)
+    }
+
+    fun inputRestored() {
+        if (!waitingForInput || releasing || profile == null) return
+        waitingForInput = false
+        disconnectedDot.hide()
+        if (state.value.status == GameStatus.PAUSED) {
+            publish(GameStatus.PAUSED, "无障碍已重新连接，点击继续恢复控制")
+        }
+        startObserver()
+    }
+
+    fun clearFeedback() {
+        overlay?.clearNotice()
+        noticeTarget = null
     }
 
     fun arm(selected: Profile, selectedBackend: BackendChoice, edit: Boolean = false): Boolean {
         check(::app.isInitialized)
-        if (releasing || ProbeRuntime.hasSession) {
+        if (recovering.value || releasing || state.value.status == GameStatus.STARTING) return false
+        if (ProbeRuntime.hasSession) {
             publish(GameStatus.ERROR, "等待上一段触控会话释放")
             return false
         }
@@ -118,7 +206,7 @@ object GameSession : InputManager.InputDeviceListener {
             stop("请在暂停后再选择方案", GameStatus.PAUSED)
             return false
         }
-        if (service == null) {
+        if (service?.checkConnection() != true) {
             publish(GameStatus.ERROR, "等待无障碍手柄输入服务")
             return false
         }
@@ -131,6 +219,8 @@ object GameSession : InputManager.InputDeviceListener {
             return false
         }
         profile = selected
+        waitingForInput = false
+        disconnectedDot.hide()
         choice = selectedBackend
         editingRequested = edit
         waitingSince = SystemClock.uptimeMillis()
@@ -206,6 +296,10 @@ object GameSession : InputManager.InputDeviceListener {
         stopSession(reason, status)
 
     private fun stopSession(reason: String, status: GameStatus, afterRelease: (() -> Unit)? = null) {
+        if (status == GameStatus.STOPPED) {
+            waitingForInput = false
+            disconnectedDot.hide()
+        }
         if (afterRelease == null && switchingTo != null) {
             switchingTo = null
             if (reason.isNotBlank()) toast("切换失败 · $reason")
@@ -233,21 +327,28 @@ object GameSession : InputManager.InputDeviceListener {
         controller.reset()
         panelContacts.reset()
         mutableInput.value = InputSnapshot()
-        if (status == GameStatus.STOPPED || service == null) {
+        if (status == GameStatus.STOPPED) {
             profile = null
             stopObserver()
         }
         overlay?.clear()
         fun finish(error: String?) {
+            main.removeCallbacks(slowRelease)
             releasing = false
             val label = when {
                 error != null && afterRelease == null -> GameStatus.ERROR
                 stopAfterRelease -> GameStatus.STOPPED
+                waitingForInput -> if (error == null) GameStatus.PAUSED else GameStatus.ERROR
                 error != null -> GameStatus.PAUSED
                 else -> status
             }
             stopAfterRelease = false
-            val detail = error ?: reason
+            val detail = when {
+                error != null && shellBacked -> "未确认触点释放 · $error"
+                error != null -> error
+                waitingForInput -> "无障碍连接中断，等待重新连接"
+                else -> reason
+            }
             Log.i(TAG, "session_end status=$label detail=$detail")
             publish(label, detail)
             if ((current != null || endingPausedSession) &&
@@ -263,11 +364,13 @@ object GameSession : InputManager.InputDeviceListener {
                     if (error != null) toast("切换失败 · $error")
                 }
             }
-            if (observing) observeWindow()
+            if (waitingForInput && service?.ready == true) inputRestored()
+            else if (observing) observeWindow()
         }
         if (current != null || wasStarting) {
             releasing = true
             publish(GameStatus.PAUSED, "正在释放触点")
+            if (shellBacked) main.postDelayed(slowRelease, 2 * TOUCH_TIMEOUT_MS)
             if (shellBacked && afterRelease != null) ShellConnection.releaseForSwitch(::finish)
             else if (shellBacked) ShellConnection.close(::finish)
             else if (current != null) current.stop(::finish) else finish(null)
@@ -367,6 +470,12 @@ object GameSession : InputManager.InputDeviceListener {
         main.removeCallbacks(observer)
     }
 
+    // A paused session releases its backend. Check prerequisites only while its panel is visible.
+    private fun canResume(): Boolean = pausedConnection ?: (
+        ControllerInput.currentController() != null &&
+            (choice == BackendChoice.ACCESSIBILITY || ShellConnection.available())
+        ).also { pausedConnection = it }
+
     private fun observeWindow() {
         val selected = switchingTo ?: profile ?: return
         val status = state.value.status
@@ -392,11 +501,13 @@ object GameSession : InputManager.InputDeviceListener {
         when (status) {
             GameStatus.WAITING -> if (editingRequested) showEditor(selected, viewport) else begin(selected, viewport)
             GameStatus.READY, GameStatus.ACTIVE -> overlay?.controls(
-                "暂停", selected, viewport.toolbar, ::pause, ::stopFromOverlay, ::showProfilePicker,
+                "暂停", status.panelStatus(backend != null), selected, viewport.toolbar,
+                ::pause, ::stopFromOverlay, ::showProfilePicker,
                 mappingViewport = viewport.mapping,
             )
             GameStatus.PAUSED, GameStatus.ERROR -> overlay?.controls(
-                "继续", selected, viewport.toolbar, ::resume, ::stopFromOverlay, ::showProfilePicker,
+                "继续", status.panelStatus(service?.ready == true && status == GameStatus.PAUSED && canResume()),
+                selected, viewport.toolbar, ::resume, ::stopFromOverlay, ::showProfilePicker,
                 ::editFromOverlay, viewport.mapping,
             )
             else -> Unit
@@ -445,7 +556,8 @@ object GameSession : InputManager.InputDeviceListener {
 
     private fun begin(selected: Profile, viewport: GameRegion) {
         val failureStatus = if (switchingTo === selected) GameStatus.PAUSED else GameStatus.ERROR
-        val capture = service ?: return
+        val pendingService = boundService
+        val capture = pendingService.get() ?: return
         val attached = ControllerInput.currentController()
         if (attached == null) {
             stop("未连接实体手柄", GameStatus.PAUSED)
@@ -493,7 +605,9 @@ object GameSession : InputManager.InputDeviceListener {
             }
             val prepared = runCatching {
                 val nextEngine = MappingEngine(selected, viewport.mapping, repository.calibration(attached))
-                capture.capture(true, screen = hybrid)
+                check(pendingService.get()?.capture(true, screen = hybrid) == true) {
+                    "未能确认无障碍输入，请检查连接后重试"
+                }
                 nextEngine
             }.getOrElse {
                 fail(it.message ?: "无法初始化映射")
@@ -529,16 +643,8 @@ object GameSession : InputManager.InputDeviceListener {
 
     private fun tick(currentToken: Int) {
         if (currentToken != token || backend == null) return
-        val now = SystemClock.uptimeMillis()
-        if (shellBacked && now - lastHealthCheck > 750) {
-            lastHealthCheck = now
-            if (!ShellConnection.available()) {
-                stop("Shizuku 停止或权限已撤销", GameStatus.ERROR)
-                return
-            }
-        }
         render()
-        main.postDelayed({ tick(currentToken) }, 16L)
+        if (currentToken == token) main.postDelayed({ tick(currentToken) }, 16L)
     }
 
     private fun render(checkTarget: Boolean = false) {
@@ -559,20 +665,25 @@ object GameSession : InputManager.InputDeviceListener {
     }
 
     private fun gameRegion(selected: Profile): GameRegion? {
-        val capture = service ?: return null
+        val capture = service?.takeIf { it.ready } ?: return null
+        return try {
+            readGameRegion(capture, selected)
+        } catch (failure: RuntimeException) {
+            Log.w(TAG, "Game window unavailable", failure)
+            null
+        }
+    }
+
+    private fun readGameRegion(capture: ControllerService, selected: Profile): GameRegion? {
         if (!app.getSystemService(PowerManager::class.java).isInteractive ||
             app.getSystemService(KeyguardManager::class.java).isKeyguardLocked) return null
-        val window = try {
-            val windows = capture.windows
-            if (windows.any { it.displayId == 0 && it.isFocused &&
-                    it.type != AccessibilityWindowInfo.TYPE_APPLICATION &&
-                    it.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY }) return null
-            windows.firstOrNull {
-                it.displayId == 0 && it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isFocused
-            }?.takeIf { it.root?.packageName?.toString() == selected.gamePackage }
-        } catch (_: SecurityException) {
-            return null
-        } ?: return null
+        val windows = capture.windows
+        if (windows.any { it.displayId == 0 && it.isFocused &&
+                it.type != AccessibilityWindowInfo.TYPE_APPLICATION &&
+                it.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY }) return null
+        val window = windows.firstOrNull {
+            it.displayId == 0 && it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isFocused
+        }?.takeIf { it.root?.packageName?.toString() == selected.gamePackage } ?: return null
         val bounds = Rect()
         window.getBoundsInScreen(bounds)
         val metrics = capture.getSystemService(WindowManager::class.java).maximumWindowMetrics
@@ -612,6 +723,7 @@ object GameSession : InputManager.InputDeviceListener {
     private fun publish(status: GameStatus, detail: String, backend: String = "", viewport: Viewport? = null) {
         val next = GameSnapshot(status, detail, backend, viewport)
         if (mutableState.value == next) return
+        pausedConnection = null
         mutableState.value = next
         val entry = listOf(status.label, detail, backend).filter(String::isNotBlank).joinToString(" · ")
         val timestamped = "${LocalDateTime.now().format(logTimestamp)}  $entry"

@@ -17,15 +17,18 @@ import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import java.util.Locale
 
 class ProbeActivity : Activity() {
     private lateinit var helper: ProbeView
     private lateinit var choice: BackendChoice
+    private var resumed = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ProbeRuntime.initialize(application)
         choice = BackendChoice.valueOf(intent.getStringExtra("backend") ?: BackendChoice.AUTO.name)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         helper = ProbeView(this)
@@ -41,7 +44,10 @@ class ProbeActivity : Activity() {
             action("暂停") { ProbeRuntime.stop() }
             action("返回") { finish() }
         }
-        frame.addView(tools, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+        frame.addView(HorizontalScrollView(this).apply {
+            isFillViewport = true
+            addView(tools)
+        }, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
         setContentView(frame)
         window.insetsController?.apply {
             hide(WindowInsets.Type.systemBars())
@@ -51,7 +57,18 @@ class ProbeActivity : Activity() {
     }
 
     private fun LinearLayout.action(label: String, callback: () -> Unit) {
-        addView(Button(this@ProbeActivity).apply { text = label; setOnClickListener { callback() } })
+        val density = resources.displayMetrics.density
+        val target = (48 * density).toInt()
+        val inset = (12 * density).toInt()
+        addView(Button(this@ProbeActivity, null, android.R.attr.borderlessButtonStyle).apply {
+            text = label
+            minWidth = target
+            minimumWidth = target
+            minHeight = target
+            setPadding(inset, 0, inset, 0)
+            setTextColor(Color.WHITE)
+            setOnClickListener { callback() }
+        })
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -59,7 +76,14 @@ class ProbeActivity : Activity() {
         if (hasFocus) attachIfFocused() else if (::helper.isInitialized) ProbeRuntime.detach(helper)
     }
 
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+        attachIfFocused()
+    }
+
     override fun onPause() {
+        resumed = false
         if (::helper.isInitialized) ProbeRuntime.detach(helper)
         super.onPause()
     }
@@ -71,7 +95,7 @@ class ProbeActivity : Activity() {
         ProbeRuntime.motion(event, "Activity") || super.dispatchGenericMotionEvent(event)
 
     private fun attachIfFocused() {
-        if (!hasWindowFocus() || helper.width <= 1 || helper.height <= 1) return
+        if (!resumed || !hasWindowFocus() || helper.width <= 1 || helper.height <= 1) return
         val location = IntArray(2)
         helper.getLocationOnScreen(location)
         ProbeRuntime.attach(helper, Viewport(location[0], location[1], helper.width, helper.height))
@@ -87,17 +111,23 @@ class ProbeView(context: Context) : View(context) {
     private var cancelled = 0
     private var shoulderDown = 0
     private var rightMovesWithShoulder = 0
-    private var diagnostics = "已暂停"
+    private val targets = arrayOf(Point(.21f, .68f), Point(.55f, .54f), Point(.82f, .70f), Point(.82f, .48f))
+    private var statusLine = "已暂停"
+    private var inputLine = ""
+    private var statsLine = stats()
     private var firstDownTime = 0L
     private val density = resources.displayMetrics.density
 
     fun diagnostics(status: String, state: ControllerState, source: String) {
-        diagnostics = String.format(Locale.ROOT,
-            "%s  ·  %s\n左  %.2f / %.2f     右  %.2f / %.2f     LT %.2f  RT %.2f     %s",
-            status, source, state.left.x, state.left.y, state.right.x, state.right.y, state.lt, state.rt,
+        statusLine = "$status  ·  $source"
+        inputLine = String.format(Locale.ROOT,
+            "左  %.2f / %.2f     右  %.2f / %.2f     LT %.2f  RT %.2f     %s",
+            state.left.x, state.left.y, state.right.x, state.right.y, state.lt, state.rt,
             state.buttons.joinToString(" "))
         invalidate()
     }
+
+    private fun stats() = "事件 $received   当前触点 ${active.size}   峰值 $peak   RB 并发 $shoulderDown   按肩键时右摇杆移动 $rightMovesWithShoulder"
 
     fun resetStats() {
         active.clear()
@@ -107,6 +137,7 @@ class ProbeView(context: Context) : View(context) {
         cancelled = 0
         shoulderDown = 0
         rightMovesWithShoulder = 0
+        statsLine = stats()
         Log.i(ProbeRuntime.TAG, "probe_reset width=$width height=$height")
     }
 
@@ -153,6 +184,7 @@ class ProbeView(context: Context) : View(context) {
                     "rb=$shoulderDown rightDuring=$rightMovesWithShoulder cancellations=$cancelled")
             if (action == MotionEvent.ACTION_UP) performClick()
         }
+        statsLine = stats()
         invalidate()
         return true
     }
@@ -166,13 +198,13 @@ class ProbeView(context: Context) : View(context) {
         canvas.drawColor(Color.rgb(23, 28, 36))
         paint.color = Color.WHITE
         paint.textSize = 14 * density
-        val lines = diagnostics.split('\n') + "事件 $received   当前触点 ${active.size}   峰值 $peak   RB 并发 $shoulderDown   按肩键时右摇杆移动 $rightMovesWithShoulder"
-        lines.forEachIndexed { index, line -> canvas.drawText(line, 14 * density, (72 + 19 * index) * density, paint) }
+        canvas.drawText(statusLine, 14 * density, 72 * density, paint)
+        canvas.drawText(inputLine, 14 * density, 91 * density, paint)
+        canvas.drawText(statsLine, 14 * density, 110 * density, paint)
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = 2 * density
         paint.color = Color.rgb(116, 137, 168)
-        listOf(Point(.21f, .68f), Point(.55f, .54f), Point(.82f, .70f), Point(.82f, .48f))
-            .forEach { canvas.drawCircle(it.x * width, it.y * height, 24 * density, paint) }
+        for (point in targets) canvas.drawCircle(point.x * width, point.y * height, 24 * density, paint)
         paint.style = Paint.Style.FILL
         paint.color = Color.rgb(154, 218, 253)
         active.values.forEach { canvas.drawCircle(it.x, it.y, 12 * density, paint) }

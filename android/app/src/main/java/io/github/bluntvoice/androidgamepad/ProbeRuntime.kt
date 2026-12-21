@@ -1,7 +1,7 @@
 package io.github.bluntvoice.androidgamepad
 
+import android.app.Application
 import android.app.KeyguardManager
-import android.content.Context
 import android.hardware.input.InputManager
 import android.os.Handler
 import android.os.Looper
@@ -20,7 +20,7 @@ object ProbeRuntime : InputManager.InputDeviceListener {
     const val TAG = "GamepadProbe"
     private val main = Handler(Looper.getMainLooper())
     private val input = ControllerInput()
-    private lateinit var context: Context
+    private lateinit var context: Application
     private var engine: MappingEngine? = null
     private var backend: TouchBackend? = null
     private var usingShizuku = false
@@ -34,18 +34,23 @@ object ProbeRuntime : InputManager.InputDeviceListener {
     private var stopping = false
     private var lastInputLog = 0L
     private var source = ""
-    var service: ControllerService? = null
+    private val service get() = GameSession.service
     var status = "已暂停"
         private set
     val running get() = backend != null
     val hasSession get() = preparing || running || stopping
     val controllerState get() = input.state
 
-    fun initialize(app: Context) {
+    fun initialize(app: Application) {
         if (::context.isInitialized) return
-        context = app.applicationContext
+        context = app
         context.getSystemService(InputManager::class.java).registerInputDeviceListener(this, main)
-        Shizuku.addBinderDeadListener { main.post { ShellConnection.lost("Shizuku 已停止") } }
+        Shizuku.addBinderDeadListener {
+            main.post {
+                if (!ShellConnection.available()) ShellConnection.lost("Shizuku 已停止")
+            }
+        }
+        Shizuku.addBinderReceivedListener { main.post { service?.recoverIfNeeded() } }
     }
 
     fun attach(view: ProbeView, area: Viewport) {
@@ -56,9 +61,9 @@ object ProbeRuntime : InputManager.InputDeviceListener {
 
     fun detach(view: ProbeView) {
         if (testView !== view) return
-        stop("测试窗口失去焦点")
         testView = null
         viewport = null
+        stop("测试窗口失去焦点")
     }
 
     fun start(choice: BackendChoice, probeMode: ProbeMode, durationMs: Long) {
@@ -91,7 +96,10 @@ object ProbeRuntime : InputManager.InputDeviceListener {
             engine = MappingEngine(testProfile, area)
             backend = ready
             started = SystemClock.uptimeMillis()
-            if (mode == ProbeMode.CONTROLLER) service?.capture(true)
+            if (mode == ProbeMode.CONTROLLER && service?.capture(true) == false) {
+                stop("未能确认无障碍输入，请检查连接后重试")
+                return
+            }
             testView?.resetStats()
             update(if (usingShizuku) "控制中 · Shizuku" else "控制中 · 无障碍")
             tick(attempt, durationMs)

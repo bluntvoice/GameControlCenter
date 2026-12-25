@@ -1,6 +1,6 @@
 package io.github.bluntvoice.androidgamepad
 
-internal const val TOUCH_TIMEOUT_MS = 1200L
+internal const val TOUCH_TIMEOUT_MS = 2500L
 
 internal fun samePointers(a: List<Contact>, b: List<Contact>) =
     a.size == b.size && a.indices.all { a[it].id == b[it].id }

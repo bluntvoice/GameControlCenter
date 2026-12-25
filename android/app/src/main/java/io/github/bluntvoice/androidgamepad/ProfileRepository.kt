@@ -83,6 +83,10 @@ class ProfileRepository(private val context: Application) {
         get() = preferences.getBoolean("hybridTouch", false)
         set(value) { preferences.commitChecked("无法保存触屏并用设置") { putBoolean("hybridTouch", value) } }
 
+    var pauseOnAppSwitch: Boolean
+        get() = preferences.getBoolean("pauseOnAppSwitch", false)
+        set(value) { preferences.commitChecked("无法保存切出自动暂停设置") { putBoolean("pauseOnAppSwitch", value) } }
+
     var showHints: Boolean
         get() = preferences.getBoolean("showHints", true)
         set(value) { preferences.commitChecked("无法保存键位显示设置") { putBoolean("showHints", value) } }

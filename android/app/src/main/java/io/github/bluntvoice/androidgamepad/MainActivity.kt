@@ -355,6 +355,8 @@ class MainActivity : ComponentActivity() {
                                     TextButton(onClick = { startActivity(intent) }) { Text("手柄·阿西西") }
                                 }
                             }
+                            HorizontalDivider()
+                            RuntimeLogSection()
                         }
                         Page.SETTINGS -> {
                             val notificationsAllowed = remember(resume) {
@@ -392,6 +394,14 @@ class MainActivity : ComponentActivity() {
                                         repository.hybridTouch = enabled
                                         revision++
                                         if (enabled) "手柄与触屏并用已开启" else "手柄与触屏并用已关闭"
+                                    }
+                                }
+                                SwitchSetting("切出游戏时自动暂停", remember(revision) { repository.pauseOnAppSwitch },
+                                    detail = "默认关闭。切出游戏时保持连接不暂停，仅停止向其他应用注入触点并在切回后立即恢复") { enabled ->
+                                    change {
+                                        repository.pauseOnAppSwitch = enabled
+                                        revision++
+                                        if (enabled) "切出游戏时将自动暂停" else "切出游戏时将保持连接"
                                     }
                                 }
                                 val calibration = remember(attached, revision) { repository.calibration(attached) }
@@ -446,13 +456,6 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                             HorizontalDivider()
-                            var showLog by rememberSaveable { mutableStateOf(false) }
-                            SettingsLink("运行日志", expanded = showLog) { showLog = !showLog }
-                            if (showLog) {
-                                val log by GameSession.log.collectAsStateWithLifecycle()
-                                if (log.isEmpty()) Text("暂无控制记录")
-                                log.takeLast(12).asReversed().forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
-                            }
                             Text("版本 ${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodySmall)
                         }
                     }
@@ -832,6 +835,43 @@ private fun HintColors(repository: ProfileRepository, revision: Int, save: (Hint
         },
         dismissButton = { TextButton(onClick = { selected = null }) { Text("取消") } },
     )
+}
+
+@Composable
+private fun RuntimeLogSection() {
+    val log by GameSession.log.collectAsStateWithLifecycle()
+    var showLog by rememberSaveable { mutableStateOf(true) }
+    var visibleCount by rememberSaveable { mutableIntStateOf(30) }
+    val ordered = remember(log) { log.asReversed() }
+    val shown = ordered.take(visibleCount)
+    SettingsLink("运行日志", if (log.isEmpty()) "暂无记录" else "共 ${log.size} 条 · 显示最新 ${shown.size} 条", expanded = showLog) {
+        showLog = !showLog
+    }
+    if (!showLog) return
+    if (log.isEmpty()) {
+        Text("暂无控制记录", style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        return
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        shown.forEach { entry ->
+            Text(entry, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+        }
+        if (visibleCount < ordered.size) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(onClick = { visibleCount = (visibleCount + 50).coerceAtMost(ordered.size) }) {
+                    Text("加载更早 50 条")
+                }
+                TextButton(onClick = { visibleCount = ordered.size }) {
+                    Text("显示全部 (${ordered.size})")
+                }
+            }
+        } else if (ordered.size > 30) {
+            TextButton(onClick = { visibleCount = 30 }) {
+                Text("收起至最新 30 条")
+            }
+        }
+    }
 }
 
 private fun BackendChoice.label() = when (this) {

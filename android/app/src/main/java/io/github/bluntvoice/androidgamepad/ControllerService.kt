@@ -26,6 +26,7 @@ import android.view.accessibility.AccessibilityManager
 class ControllerService : AccessibilityService() {
     private val consumed = mutableSetOf<Pair<Int, Int>>()
     private val binding = InputBinding(::configure)
+    private val connectionVerifier = ConnectionVerifier()
     private val capturing get() = binding.current.joystick
     private val capturingScreen get() = binding.current.screen
     private val main = Handler(Looper.getMainLooper())
@@ -130,7 +131,13 @@ class ControllerService : AccessibilityService() {
     internal fun checkConnection(): Boolean {
         if (GameSession.service !== this) return false
         val wasReady = ready
-        val matches = readInfo()?.matches(binding.current) == true
+        val info = readInfo()
+        if (info == null && wasReady && connectionVerifier.stillConnected(readSucceeded = false, matches = false)) {
+            retryLater()
+            return true
+        }
+        val matches = info?.matches(binding.current) == true
+        connectionVerifier.stillConnected(readSucceeded = info != null, matches = matches)
         if (!binding.verify(matches)) {
             if (wasReady) {
                 GameSession.inputUnavailable()

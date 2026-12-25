@@ -32,20 +32,20 @@ class RuntimeHealthTest {
         assertFalse(delivery.expired(5000))
         delivery.start(5000)
         assertTrue(delivery.pending)
-        assertFalse(delivery.expired(6199))
-        assertTrue(delivery.expired(6200))
-        assertFalse(delivery.complete(6200))
+        assertFalse(delivery.expired(5000 + TOUCH_TIMEOUT_MS - 1))
+        assertTrue(delivery.expired(5000 + TOUCH_TIMEOUT_MS))
+        assertFalse(delivery.complete(5000 + TOUCH_TIMEOUT_MS))
         assertFalse(delivery.pending)
-        assertFalse(delivery.complete(6201))
+        assertFalse(delivery.complete(5000 + TOUCH_TIMEOUT_MS + 1))
     }
 
     @Test fun eachAcknowledgedFrameHasItsOwnDeadline() {
         val delivery = FrameDelivery()
         delivery.start(10)
-        assertTrue(delivery.complete(1209))
-        delivery.start(1210)
-        assertFalse(delivery.expired(1211))
-        assertTrue(delivery.complete(1300))
+        assertTrue(delivery.complete(10 + TOUCH_TIMEOUT_MS - 1))
+        delivery.start(10 + TOUCH_TIMEOUT_MS)
+        assertFalse(delivery.expired(10 + TOUCH_TIMEOUT_MS + 1))
+        assertTrue(delivery.complete(10 + TOUCH_TIMEOUT_MS + 90))
     }
 
     @Test fun movementCanMergeButDownUpAndPointerOrderCannot() {

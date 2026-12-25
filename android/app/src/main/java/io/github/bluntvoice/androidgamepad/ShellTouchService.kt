@@ -117,10 +117,13 @@ class ShellTouchService : ITouchService.Stub() {
         }
         try {
             check(SystemClock.uptimeMillis() < deadline) { "触控心跳超时，请重新连接" }
-            if (contacts.isNotEmpty() && foregroundPackage.isNotEmpty()) {
-                check(isForeground(foregroundPackage)) { "目标游戏已经离开前台" }
+            if (contacts.isNotEmpty() && foregroundPackage.isNotEmpty() && !isForeground(foregroundPackage)) {
+                // Transient focus blip or app switch: release active touches safely without tearing down the session.
+                check(stream.cancel(::inject)) { "系统未确认触点已取消" }
+                stream.reset()
+            } else {
+                check(stream.render(contacts, ::inject)) { "系统拒绝触控事件" }
             }
-            check(stream.render(contacts, ::inject)) { "系统拒绝触控事件" }
         } catch (failure: Exception) {
             reset()
             throw failure

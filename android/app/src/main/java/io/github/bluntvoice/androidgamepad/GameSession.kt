@@ -59,6 +59,7 @@ object GameSession : InputManager.InputDeviceListener {
     val log = mutableLog.asStateFlow()
     private val controller = ControllerInput()
     private val autoResume = AutoResume()
+    private val focusGuard = FocusGuard()
     private val panelContacts = PanelContactGuard()
     private lateinit var app: Application
     lateinit var repository: ProfileRepository
@@ -102,6 +103,7 @@ object GameSession : InputManager.InputDeviceListener {
     private var pausedConnection: Boolean? = null
     private var lastTargetCheck = 0L
     private var hadContacts = false
+    private var focusSuppressed = false
     private var lastInputLog = 0L
     private val observer = object : Runnable {
         override fun run() {
@@ -301,6 +303,69 @@ object GameSession : InputManager.InputDeviceListener {
     fun stop(reason: String = "", status: GameStatus = GameStatus.STOPPED) =
         stopSession(reason, status)
 
+    private fun updateViewport(selected: Profile, viewport: GameRegion): Boolean {
+        val attached = deviceId?.let(InputDevice::getDevice) ?: ControllerInput.currentController()
+        if (attached == null) {
+            centerControllerInput(flush = true)
+            stop("未连接实体手柄", GameStatus.PAUSED)
+            return false
+        }
+        val prepared = runCatching {
+            MappingEngine(selected, viewport.mapping, repository.calibration(attached))
+        }.getOrElse {
+            stop(it.message ?: "无法适配新的游戏区域", GameStatus.PAUSED)
+            return false
+        }
+        // Release contacts mapped to the previous orientation before switching to the new coordinates.
+        hadContacts = false
+        backend?.frame(emptyList())
+        screenContacts = if (screenContacts != null) ScreenContacts() else null
+        region = viewport
+        engine = prepared
+        lastTargetCheck = SystemClock.uptimeMillis()
+        val current = state.value
+        publish(current.status, current.detail, current.backend, viewport.mapping)
+        Log.i(TAG, "viewport_updated safe=${viewport.safe} mapping=${viewport.mapping}")
+        return true
+    }
+
+    private fun enterFocusSuppressed() {
+        if (focusSuppressed) return
+        focusSuppressed = true
+        centerControllerInput(flush = true)
+        screenContacts = if (screenContacts != null) ScreenContacts() else null
+        // Release global touchscreen/joystick/key interception immediately so the phone stays responsive outside the game.
+        service?.capture(false)
+        autoResume.resetWindow()
+        overlay?.clear()
+        Log.i(TAG, "focus_suppressed=true capture_released=true")
+    }
+
+    private fun exitFocusSuppressed(): Boolean {
+        if (!focusSuppressed) return true
+        val hybrid = screenContacts != null
+        val restored = service?.capture(true, screen = hybrid) == true
+        if (!restored) {
+            Log.w(TAG, "focus_suppressed=true capture_restore_failed=true")
+            stop("未能恢复无障碍输入，请检查连接后重试", GameStatus.PAUSED)
+            return false
+        }
+        focusSuppressed = false
+        lastTargetCheck = 0L
+        Log.i(TAG, "focus_suppressed=false capture_restored=true hybrid=$hybrid")
+        return true
+    }
+
+    private fun centerControllerInput(flush: Boolean) {
+        controller.reset()
+        mutableInput.value = InputSnapshot()
+        overlay?.pressed(emptySet())
+        if (flush) {
+            hadContacts = false
+            backend?.frame(emptyList())
+        }
+    }
+
     private fun stopSession(reason: String, status: GameStatus, afterRelease: (() -> Unit)? = null) {
         autoResume.resetWindow()
         if (status == GameStatus.STOPPED) {
@@ -326,6 +391,9 @@ object GameSession : InputManager.InputDeviceListener {
         val endingPausedSession = status == GameStatus.STOPPED && previousProfile != null &&
             state.value.status == GameStatus.PAUSED && !editingRequested
         ++token
+        if (current != null) {
+            current.frame(emptyList())
+        }
         if (current != null || wasStarting) service?.capture(false)
         backend = null
         screenContacts = null
@@ -334,6 +402,8 @@ object GameSession : InputManager.InputDeviceListener {
         deviceId = null
         controller.reset()
         panelContacts.reset()
+        focusGuard.reset()
+        focusSuppressed = false
         mutableInput.value = InputSnapshot()
         if (status == GameStatus.STOPPED) {
             profile = null
@@ -488,18 +558,42 @@ object GameSession : InputManager.InputDeviceListener {
         val status = state.value.status
         if (releasing) return
         val viewport = gameRegion(selected)
+        if (status in ACTIVE_STATES) {
+            val decision = focusGuard.evaluate(
+                hasGameWindow = viewport != null,
+                viewportChanged = viewport != null && region != null && region != viewport,
+                pauseOnAppSwitch = repository.pauseOnAppSwitch,
+                now = SystemClock.uptimeMillis(),
+            )
+            when (decision) {
+                FocusDecision.HOLD_SUPPRESSED -> {
+                    enterFocusSuppressed()
+                    return
+                }
+                FocusDecision.PAUSE_LEFT_GAME -> {
+                    autoResume.resetWindow()
+                    overlay?.clear()
+                    stop("游戏已失焦、锁屏或离开横屏", GameStatus.PAUSED)
+                    return
+                }
+                FocusDecision.UPDATE_VIEWPORT -> {
+                    val nextViewport = viewport ?: return
+                    if (!updateViewport(selected, nextViewport)) return
+                    if (!exitFocusSuppressed()) return
+                }
+                FocusDecision.ACTIVE -> {
+                    if (!exitFocusSuppressed()) return
+                }
+            }
+        }
         if (viewport == null) {
             autoResume.resetWindow()
             overlay?.clear()
-            if (status in ACTIVE_STATES || status == GameStatus.EDITING) {
+            if (status == GameStatus.EDITING) {
                 stop("游戏已失焦、锁屏或离开横屏", GameStatus.PAUSED)
             } else if (status == GameStatus.WAITING && SystemClock.uptimeMillis() - waitingSince > 60_000) {
                 stop("未找到横屏游戏窗口，请重新开始", GameStatus.ERROR)
             }
-            return
-        }
-        if (status in ACTIVE_STATES && region != viewport) {
-            stop("游戏有效区域已变化", GameStatus.PAUSED)
             return
         }
         if (status == GameStatus.EDITING && region != viewport) {
@@ -644,6 +738,8 @@ object GameSession : InputManager.InputDeviceListener {
             }
             if (switched) switchingTo = null
             controller.reset()
+            focusGuard.reset()
+            focusSuppressed = false
             engine = prepared
             backend = newBackend
             started = SystemClock.uptimeMillis()
@@ -671,17 +767,45 @@ object GameSession : InputManager.InputDeviceListener {
     }
 
     private fun render(checkTarget: Boolean = false) {
+        val activeDeviceId = deviceId
+        if (activeDeviceId != null && InputDevice.getDevice(activeDeviceId) == null) {
+            centerControllerInput(flush = true)
+            stop("手柄已断开，等待重连后自动恢复", GameStatus.PAUSED)
+            return
+        }
+        if (focusSuppressed) {
+            hadContacts = false
+            backend?.frame(emptyList())
+            return
+        }
         val now = SystemClock.uptimeMillis()
         val generated = engine?.frame(controller.state, now) ?: return
         val controllerContacts = panelContacts.filter(generated) { overlay?.covers(it) == true }
         val contacts = screenContacts?.combine(controllerContacts) ?: controllerContacts
         if (contacts.isNotEmpty() && (checkTarget || !hadContacts || now - lastTargetCheck >= 48)) {
             val selected = profile ?: return
-            if (gameRegion(selected) != region) {
-                stop("触控前检查发现游戏已失焦或区域变化", GameStatus.PAUSED)
-                return
+            val currentViewport = gameRegion(selected)
+            val decision = focusGuard.evaluate(
+                hasGameWindow = currentViewport != null,
+                viewportChanged = currentViewport != null && currentViewport != region,
+                pauseOnAppSwitch = repository.pauseOnAppSwitch,
+                now = now,
+            )
+            when (decision) {
+                FocusDecision.ACTIVE -> lastTargetCheck = now
+                FocusDecision.HOLD_SUPPRESSED -> {
+                    enterFocusSuppressed()
+                    return
+                }
+                FocusDecision.UPDATE_VIEWPORT -> {
+                    val nextViewport = currentViewport ?: return
+                    if (!updateViewport(selected, nextViewport)) return
+                }
+                FocusDecision.PAUSE_LEFT_GAME -> {
+                    stop("触控前检查发现游戏已失焦或区域变化", GameStatus.PAUSED)
+                    return
+                }
             }
-            lastTargetCheck = now
         }
         hadContacts = contacts.isNotEmpty()
         backend?.frame(contacts)
@@ -738,14 +862,21 @@ object GameSession : InputManager.InputDeviceListener {
     override fun onInputDeviceRemoved(deviceId: Int) {
         pausedConnection = null
         autoResume.resetWindow()
-        if (deviceId == this.deviceId) stop("手柄已断开，等待重连后自动恢复", GameStatus.PAUSED)
-        else if (screenContacts?.usesDevice(deviceId) == true) stop("触摸设备已断开", GameStatus.PAUSED)
+        if (deviceId == this.deviceId) {
+            centerControllerInput(flush = true)
+            stop("手柄已断开，等待重连后自动恢复", GameStatus.PAUSED)
+        } else if (screenContacts?.usesDevice(deviceId) == true) {
+            stop("触摸设备已断开", GameStatus.PAUSED)
+        }
     }
 
     override fun onInputDeviceChanged(deviceId: Int) {
         pausedConnection = null
         autoResume.resetWindow()
-        if (deviceId == this.deviceId) stop("手柄能力已变化，正在重新识别", GameStatus.PAUSED)
+        if (deviceId == this.deviceId) {
+            centerControllerInput(flush = true)
+            stop("手柄能力已变化，正在重新识别", GameStatus.PAUSED)
+        }
     }
 
     private fun publish(status: GameStatus, detail: String, backend: String = "", viewport: Viewport? = null) {
@@ -756,10 +887,11 @@ object GameSession : InputManager.InputDeviceListener {
         mutableState.value = next
         val entry = listOf(status.label, detail, backend).filter(String::isNotBlank).joinToString(" · ")
         val timestamped = "${LocalDateTime.now().format(logTimestamp)}  $entry"
-        mutableLog.value = (mutableLog.value + timestamped).takeLast(40)
+        mutableLog.value = (mutableLog.value + timestamped).takeLast(MAX_LOG_ENTRIES)
         Log.i(TAG, entry)
     }
 
+    private const val MAX_LOG_ENTRIES = 500
     private val ACTIVE_STATES = setOf(GameStatus.STARTING, GameStatus.READY, GameStatus.ACTIVE)
     private val SWITCH_STATES = setOf(GameStatus.READY, GameStatus.ACTIVE, GameStatus.PAUSED, GameStatus.ERROR)
 }

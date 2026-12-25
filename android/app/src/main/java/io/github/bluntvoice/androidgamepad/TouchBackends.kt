@@ -201,7 +201,7 @@ object ShellConnection {
         }
 
         val serviceArgs = Shizuku.UserServiceArgs(ComponentName(context, ShellTouchService::class.java))
-            .daemon(false).processNameSuffix("gamepad_touch").version(5)
+            .daemon(false).processNameSuffix("gamepad_touch").version(6)
         fun bind(retry: Boolean) {
             if (target !== candidate) return
             status = if (retry) "正在重新连接 Shizuku UserService" else "正在连接 Shizuku UserService"

@@ -11,8 +11,16 @@ android {
         applicationId 'io.github.bluntvoice.androidgamepad'
         minSdk 34
         targetSdk 34
-        versionCode 30
-        versionName '0.1.0-beta.21'
+        versionCode 31
+        versionName '0.1.0'
+    }
+
+    buildTypes {
+        release {
+            // Reuse existing keystore certificate so beta playtest installs can upgrade in place without data loss.
+            signingConfig signingConfigs.debug
+            minifyEnabled false
+        }
     }
 
     buildFeatures {

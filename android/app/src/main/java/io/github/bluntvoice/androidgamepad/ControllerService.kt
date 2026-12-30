@@ -156,7 +156,12 @@ class ControllerService : AccessibilityService() {
         val request = CaptureConfig(enabled, enabled && screen, enabled || consumed.isNotEmpty())
         if (binding.apply(request)) return true
         Log.w(TAG, "Input configuration not confirmed: $request")
-        retryLater()
+        if (!enabled) {
+            main.removeCallbacks(retry)
+            main.postDelayed(retry, 50L)
+        } else {
+            retryLater()
+        }
         return false
     }
 
@@ -199,8 +204,13 @@ class ControllerService : AccessibilityService() {
             return
         }
         if (!event.isFromSource(InputDevice.SOURCE_JOYSTICK)) return
+        if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
+            if (GameSession.accepts(event.deviceId)) GameSession.motionCancel(event.deviceId)
+            return
+        }
         if (GameSession.accepts(event.deviceId)) GameSession.motion(event)
         else if (ProbeRuntime.accepts(event.deviceId)) ProbeRuntime.motion(event, "AccessibilityService")
+        else GameSession.unexpectedControllerMotion(event)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {

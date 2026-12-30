@@ -53,6 +53,7 @@ class ShellTouchService : ITouchService.Stub() {
     private var targetUid = -1
     private var foregroundPackage = ""
     private var downTime = 0L
+    private var releaseFailed = false
     private val manager by lazy {
         Class.forName("android.hardware.input.InputManagerGlobal").getMethod("getInstance").invoke(null)
             ?: error("系统输入管理服务不可用")
@@ -88,7 +89,8 @@ class ShellTouchService : ITouchService.Stub() {
             generalInjector
             check(isForeground(foregroundPackage)) { "Shizuku 未核实目标游戏在主显示屏前台" }
         }
-        check(reset()) { "上一次触控取消失败" }
+        check(reset(preferCleanRelease = false)) { "上一次触控取消失败" }
+        releaseFailed = false
         val recipient = object : IBinder.DeathRecipient {
             override fun binderDied() {
                 synchronized(this@ShellTouchService) {
@@ -119,47 +121,70 @@ class ShellTouchService : ITouchService.Stub() {
             check(SystemClock.uptimeMillis() < deadline) { "触控心跳超时，请重新连接" }
             if (contacts.isNotEmpty() && foregroundPackage.isNotEmpty() && !isForeground(foregroundPackage)) {
                 // Transient focus blip or app switch: release active touches safely without tearing down the session.
-                check(stream.cancel(::inject)) { "系统未确认触点已取消" }
-                stream.reset()
+                if (!stream.cancel(::inject)) {
+                    releaseFailed = true
+                    error("系统未确认触点已取消")
+                }
             } else {
                 check(stream.render(contacts, ::inject)) { "系统拒绝触控事件" }
             }
         } catch (failure: Exception) {
-            reset()
+            reset(preferCleanRelease = false)
             throw failure
         } catch (failure: LinkageError) {
-            reset()
+            reset(preferCleanRelease = false)
             throw failure
         }
         deadline = SystemClock.uptimeMillis() + TOUCH_TIMEOUT_MS
     }
 
     @Synchronized
-    override fun close(): String? = checked {
+    override fun close(): String? = closeSession(emptySet())
+
+    @Synchronized
+    override fun closeWithRecenter(recenterIds: Array<String>): String? = closeSession(recenterIds.toSet())
+
+    private fun closeSession(recenterIds: Set<String>): String? = checked {
         check(targetUid < 0 || Binder.getCallingUid() == ownerUid)
-        check(reset()) { "系统未确认触点已取消" }
+        check(reset(preferCleanRelease = true, recenterIds = recenterIds)) { "系统未确认触点已取消" }
     }
 
     @Synchronized
     override fun destroy() {
         if (Binder.getCallingUid() != ownerUid && Binder.getCallingUid() != Process.myUid()) return
-        reset()
+        reset(preferCleanRelease = true)
         exitProcess(0)
     }
 
-    private fun reset(): Boolean {
+    private fun reset(preferCleanRelease: Boolean = false, recenterIds: Set<String> = emptySet()): Boolean {
         watchdogHandler.removeCallbacks(watchdog)
-        val cancelled = runCatching { stream.cancel(::inject) }.getOrDefault(false)
-        stream.reset()
+        val canCleanRelease = preferCleanRelease && (
+            foregroundPackage.isEmpty() || runCatching { isForeground(foregroundPackage) }.getOrDefault(false)
+        )
+        val released = if (stream.hasActive) {
+            var ok = false
+            if (canCleanRelease) {
+                ok = runCatching { stream.releaseAll(recenterIds, ::inject) }.getOrDefault(false)
+            }
+            if (!ok && stream.hasActive) {
+                ok = runCatching { stream.cancel(::inject) }.getOrDefault(false)
+            }
+            ok && !stream.hasActive
+        } else {
+            !releaseFailed
+        }
+        releaseFailed = !released
         death?.let { recipient -> runCatching { owner?.unlinkToDeath(recipient, 0) } }
         death = null
         deadline = 0L
         owner = null
-        ownerUid = -1
-        targetUid = -1
-        foregroundPackage = ""
-        downTime = 0
-        return cancelled
+        if (released) {
+            ownerUid = -1
+            targetUid = -1
+            foregroundPackage = ""
+            downTime = 0
+        }
+        return released
     }
 
     private fun inject(event: TouchEvent): Boolean {

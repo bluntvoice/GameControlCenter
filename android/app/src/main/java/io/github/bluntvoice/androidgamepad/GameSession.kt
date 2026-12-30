@@ -61,6 +61,7 @@ object GameSession : InputManager.InputDeviceListener {
     private val autoResume = AutoResume()
     private val focusGuard = FocusGuard()
     private val panelContacts = PanelContactGuard()
+    private val manualStick = ManualStickOverride()
     private lateinit var app: Application
     lateinit var repository: ProfileRepository
         private set
@@ -234,7 +235,7 @@ object GameSession : InputManager.InputDeviceListener {
         return true
     }
 
-    fun accepts(id: Int) = backend != null && deviceId == id && !releasing
+    fun accepts(id: Int) = backend != null && deviceId == id && !releasing && !focusSuppressed
 
     fun isSessionPress(event: KeyEvent) = event.downTime >= started
 
@@ -246,14 +247,39 @@ object GameSession : InputManager.InputDeviceListener {
     }
 
     fun motion(event: MotionEvent): Boolean {
-        if (!accepts(event.deviceId)) return false
+        if (!accepts(event.deviceId) || event.eventTime < started) return false
         for (index in 0 until event.historySize) {
+            if (event.getHistoricalEventTime(index) < started) continue
             controller.motion(event, index)
             render()
+            if (!accepts(event.deviceId)) return true
         }
         controller.motion(event)
         acceptInput(event.deviceId)
         return true
+    }
+
+    internal fun motionCancel(id: Int) {
+        if (!accepts(id)) return
+        Log.i(TAG, "motion_cancel device=$id")
+        controller.resetMotion()
+        mutableInput.value = InputSnapshot(controller.state, "AccessibilityService", id, SystemClock.uptimeMillis())
+        overlay?.pressed(controller.state.buttons)
+        render()
+    }
+
+    internal fun unexpectedControllerMotion(event: MotionEvent) {
+        if (backend == null || releasing || focusSuppressed) return
+        val activeId = deviceId ?: return
+        if (event.deviceId == activeId) return
+        val incoming = event.device ?: return
+        if (!ControllerInput.isController(incoming)) return
+        val bound = InputDevice.getDevice(activeId)
+        if (bound == null || !ControllerInput.isController(bound)) {
+            Log.i(TAG, "controller_replaced old=$activeId new=${event.deviceId}")
+            centerControllerInput(flush = false)
+            stop("检测到手柄设备切换，正在重新连接", GameStatus.PAUSED)
+        }
     }
 
     fun screenMotion(event: MotionEvent) {
@@ -271,6 +297,12 @@ object GameSession : InputManager.InputDeviceListener {
             Pointer(event.getPointerId(index), Point(event.getRawX(index), event.getRawY(index)))
         }
         if (fingers.update(event.deviceId, event.downTime, action, event.actionIndex, points)) {
+            val activeEngine = engine
+            manualStick.onScreenContacts(
+                fingers.activeContacts(),
+                activeEngine?.joystickAnchor,
+                activeEngine?.joystickHitRadius,
+            )
             render(checkTarget = action == TouchAction.DOWN)
         }
     }
@@ -304,9 +336,10 @@ object GameSession : InputManager.InputDeviceListener {
         stopSession(reason, status)
 
     private fun updateViewport(selected: Profile, viewport: GameRegion): Boolean {
-        val attached = deviceId?.let(InputDevice::getDevice) ?: ControllerInput.currentController()
+        val attached = deviceId?.let(InputDevice::getDevice)?.takeIf(ControllerInput::isController)
+            ?: ControllerInput.currentController()
         if (attached == null) {
-            centerControllerInput(flush = true)
+            centerControllerInput(flush = false)
             stop("未连接实体手柄", GameStatus.PAUSED)
             return false
         }
@@ -320,6 +353,8 @@ object GameSession : InputManager.InputDeviceListener {
         hadContacts = false
         backend?.frame(emptyList())
         screenContacts = if (screenContacts != null) ScreenContacts() else null
+        manualStick.reset()
+        deviceId = attached.id
         region = viewport
         engine = prepared
         lastTargetCheck = SystemClock.uptimeMillis()
@@ -334,15 +369,24 @@ object GameSession : InputManager.InputDeviceListener {
         focusSuppressed = true
         centerControllerInput(flush = true)
         screenContacts = if (screenContacts != null) ScreenContacts() else null
+        manualStick.reset()
         // Release global touchscreen/joystick/key interception immediately so the phone stays responsive outside the game.
-        service?.capture(false)
+        val captureReleased = service?.capture(false) == true
         autoResume.resetWindow()
         overlay?.clear()
-        Log.i(TAG, "focus_suppressed=true capture_released=true")
+        Log.i(TAG, "focus_suppressed=true capture_released=$captureReleased")
     }
 
     private fun exitFocusSuppressed(): Boolean {
         if (!focusSuppressed) return true
+        val activeDevice = deviceId?.let(InputDevice::getDevice)
+        if (activeDevice == null || !ControllerInput.isController(activeDevice)) {
+            centerControllerInput(flush = false)
+            stop("手柄已断开，等待重连后自动恢复", GameStatus.PAUSED)
+            return false
+        }
+        controller.reset()
+        manualStick.reset()
         val hybrid = screenContacts != null
         val restored = service?.capture(true, screen = hybrid) == true
         if (!restored) {
@@ -388,13 +432,14 @@ object GameSession : InputManager.InputDeviceListener {
         val wasStarting = state.value.status == GameStatus.STARTING
         val current = backend
         val previousProfile = profile
+        val recenterIds = if (!focusSuppressed) engine?.joystickId?.let(::setOf) ?: emptySet() else emptySet()
         val endingPausedSession = status == GameStatus.STOPPED && previousProfile != null &&
             state.value.status == GameStatus.PAUSED && !editingRequested
         ++token
-        if (current != null) {
-            current.frame(emptyList())
+        if (current != null || wasStarting) {
+            val captureReleased = service?.capture(false) == true
+            if (!captureReleased) Log.w(TAG, "capture_release_unconfirmed=true")
         }
-        if (current != null || wasStarting) service?.capture(false)
         backend = null
         screenContacts = null
         engine = null
@@ -402,6 +447,7 @@ object GameSession : InputManager.InputDeviceListener {
         deviceId = null
         controller.reset()
         panelContacts.reset()
+        manualStick.reset()
         focusGuard.reset()
         focusSuppressed = false
         mutableInput.value = InputSnapshot()
@@ -448,9 +494,9 @@ object GameSession : InputManager.InputDeviceListener {
             releasing = true
             publish(GameStatus.PAUSED, "正在释放触点")
             if (shellBacked) main.postDelayed(slowRelease, 2 * TOUCH_TIMEOUT_MS)
-            if (shellBacked && afterRelease != null) ShellConnection.releaseForSwitch(::finish)
-            else if (shellBacked) ShellConnection.close(::finish)
-            else if (current != null) current.stop(::finish) else finish(null)
+            if (shellBacked && afterRelease != null) ShellConnection.releaseForSwitch(recenterIds, ::finish)
+            else if (shellBacked) ShellConnection.close(recenterIds, ::finish)
+            else if (current != null) current.stop(recenterIds, ::finish) else finish(null)
         } else {
             finish(null)
         }
@@ -738,6 +784,7 @@ object GameSession : InputManager.InputDeviceListener {
             }
             if (switched) switchingTo = null
             controller.reset()
+            manualStick.reset()
             focusGuard.reset()
             focusSuppressed = false
             engine = prepared
@@ -768,8 +815,9 @@ object GameSession : InputManager.InputDeviceListener {
 
     private fun render(checkTarget: Boolean = false) {
         val activeDeviceId = deviceId
-        if (activeDeviceId != null && InputDevice.getDevice(activeDeviceId) == null) {
-            centerControllerInput(flush = true)
+        val activeDevice = activeDeviceId?.let(InputDevice::getDevice)
+        if (activeDeviceId != null && (activeDevice == null || !ControllerInput.isController(activeDevice))) {
+            centerControllerInput(flush = false)
             stop("手柄已断开，等待重连后自动恢复", GameStatus.PAUSED)
             return
         }
@@ -779,7 +827,14 @@ object GameSession : InputManager.InputDeviceListener {
             return
         }
         val now = SystemClock.uptimeMillis()
-        val generated = engine?.frame(controller.state, now) ?: return
+        val activeEngine = engine ?: return
+        val rawGenerated = activeEngine.frame(controller.state, now)
+        val generated = if (screenContacts != null && activeEngine.joystickId != null &&
+            !manualStick.allowControllerStick(activeEngine.isLeftNeutral(controller.state))) {
+            rawGenerated.filterNot { it.id == activeEngine.joystickId }
+        } else {
+            rawGenerated
+        }
         val controllerContacts = panelContacts.filter(generated) { overlay?.covers(it) == true }
         val contacts = screenContacts?.combine(controllerContacts) ?: controllerContacts
         if (contacts.isNotEmpty() && (checkTarget || !hadContacts || now - lastTargetCheck >= 48)) {
@@ -855,15 +910,28 @@ object GameSession : InputManager.InputDeviceListener {
         val device = InputDevice.getDevice(deviceId) ?: return
         if (!ControllerInput.isController(device)) return
         pausedConnection = null
+        val activeId = this.deviceId
+        if (backend != null && !releasing && activeId != null && activeId != deviceId) {
+            val active = InputDevice.getDevice(activeId)
+            val replaced = active == null || !ControllerInput.isController(active) ||
+                (active.descriptor.isNotBlank() && active.descriptor == device.descriptor &&
+                    ControllerInput.hasJoystickAxes(device))
+            if (replaced) {
+                Log.i(TAG, "controller_added_replace old=$activeId new=$deviceId")
+                centerControllerInput(flush = false)
+                stop("手柄重新接入，正在切换设备", GameStatus.PAUSED)
+            }
+        }
         val target = profile ?: runCatching { repository.load(repository.selectedId) }.getOrNull()
         toast("手柄已连接 · ${device.name}", target)
     }
 
     override fun onInputDeviceRemoved(deviceId: Int) {
+        service?.forgetDevice(deviceId)
         pausedConnection = null
         autoResume.resetWindow()
         if (deviceId == this.deviceId) {
-            centerControllerInput(flush = true)
+            centerControllerInput(flush = false)
             stop("手柄已断开，等待重连后自动恢复", GameStatus.PAUSED)
         } else if (screenContacts?.usesDevice(deviceId) == true) {
             stop("触摸设备已断开", GameStatus.PAUSED)
@@ -874,7 +942,7 @@ object GameSession : InputManager.InputDeviceListener {
         pausedConnection = null
         autoResume.resetWindow()
         if (deviceId == this.deviceId) {
-            centerControllerInput(flush = true)
+            centerControllerInput(flush = false)
             stop("手柄能力已变化，正在重新识别", GameStatus.PAUSED)
         }
     }

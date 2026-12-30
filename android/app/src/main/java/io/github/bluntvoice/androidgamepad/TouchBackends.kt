@@ -18,7 +18,7 @@ import kotlin.math.roundToInt
 
 interface TouchBackend {
     fun frame(contacts: List<Contact>)
-    fun stop(done: (String?) -> Unit)
+    fun stop(recenterIds: Set<String> = emptySet(), done: (String?) -> Unit)
 }
 
 class AccessibilityTouchBackend(
@@ -48,7 +48,7 @@ class AccessibilityTouchBackend(
         dispatchNext()
     }
 
-    override fun stop(done: (String?) -> Unit) {
+    override fun stop(recenterIds: Set<String>, done: (String?) -> Unit) {
         if (closed) {
             done(failure)
             return
@@ -201,7 +201,7 @@ object ShellConnection {
         }
 
         val serviceArgs = Shizuku.UserServiceArgs(ComponentName(context, ShellTouchService::class.java))
-            .daemon(false).processNameSuffix("gamepad_touch").version(6)
+            .daemon(false).processNameSuffix("gamepad_touch").version(7)
         fun bind(retry: Boolean) {
             if (target !== candidate) return
             status = if (retry) "正在重新连接 Shizuku UserService" else "正在连接 Shizuku UserService"
@@ -278,13 +278,13 @@ object ShellConnection {
         target?.connectionLost(message)
     }
 
-    fun releaseForSwitch(done: (String?) -> Unit) {
+    fun releaseForSwitch(recenterIds: Set<String> = emptySet(), done: (String?) -> Unit) {
         val old = target
         if (old == null || boundService == null) {
-            close { error -> done(error ?: "Shizuku UserService 已断开") }
+            close(recenterIds) { error -> done(error ?: "Shizuku UserService 已断开") }
             return
         }
-        old.stop { error ->
+        old.stop(recenterIds) { error ->
             target = null
             if (error != null || boundService == null) {
                 close { done(error ?: "Shizuku UserService 已断开") }
@@ -301,7 +301,7 @@ object ShellConnection {
         }
     }
 
-    fun close(done: (String?) -> Unit) {
+    fun close(recenterIds: Set<String> = emptySet(), done: (String?) -> Unit) {
         val old = target
         val oldConnection = activeConnection
         target = null
@@ -312,7 +312,7 @@ object ShellConnection {
             status = error ?: "Shizuku 会话已关闭"
             done(error)
         }
-        if (old == null) finish(null) else old.stop(::finish)
+        if (old == null) finish(null) else old.stop(recenterIds, ::finish)
     }
 }
 
@@ -410,13 +410,16 @@ private class ShizukuTouchBackend(
         }
     }
 
-    override fun stop(done: (String?) -> Unit) {
+    override fun stop(recenterIds: Set<String>, done: (String?) -> Unit) {
         closing = true
         isReady = false
         queue.clear()
         val remote = service
+        val ids = recenterIds.toTypedArray()
         worker.execute {
-            val error = call { remote?.close() }
+            val error = call {
+                if (ids.isEmpty()) remote?.close() else remote?.closeWithRecenter(ids)
+            }
             handler.post { done(error) }
         }
     }

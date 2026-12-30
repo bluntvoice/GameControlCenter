@@ -6,6 +6,15 @@ Android 17 真机开发项目。已实现 Shizuku 游戏控制、本地方案、
 
 ## 版本更新记录
 
+### `0.1.0-beta.21`（2026-12-30 · `versionCode 30`）
+
+#### 修复
+- 修复手柄断连或停控瞬间因在途触控帧与清队列竞态导致空触点帧丢失、退化为 `ACTION_CANCEL` 使游戏虚拟左摇杆卡死在原方向的问题：改为通过 Shizuku `UserService`（版本升至 `7`）原子的 `closeWithRecenter` 链路，游戏在前台时先将活动左摇杆触点 `MOVE` 归中至锚点再按 `POINTER_UP` / `UP` 完整抬起，失败时才回退 `ACTION_CANCEL`。
+- 修复 `PointerStream.cancel` 与 `ShellTouchService.reset` 在注入失败时误清空活动触点状态（及目标上下文）导致后续 `close()` 虚假返回成功、掩盖触点残留的问题。
+- 修复配置非零摇杆中心校准后，重置/重连尚未收到新摇杆样本时由合成零值叠加校准偏移导致虚拟左摇杆自动偏向固定方向的问题。
+- 修复触屏并用模式下真实手指触碰左摇杆区域无法抢回控制权的问题，新增左摇杆人工接管保护（按单指追踪，右手按技能不影响左手松开恢复，松手且实体摇杆回中后恢复），并加强无障碍截获释放失败的快速重试与基于设备 `descriptor` 的重连切换检测。
+- 修复失焦抑制期间仍接受残留摇杆事件、未过滤 `ACTION_CANCEL` 及会话前历史摇杆事件的问题。
+
 ### `0.1.0-beta.20`（2026-12-25 · `versionCode 29` · [Release](https://github.com/bluntvoice/GameControlCenter/releases/tag/android-v0.1.0-beta.20)）
 
 #### 新增

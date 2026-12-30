@@ -129,8 +129,8 @@ object ProbeRuntime : InputManager.InputDeviceListener {
             Log.i(TAG, "session_end result=${error ?: "ok"} reason=$reason")
             update(if (error == null) reason else "控制异常 · $error")
         }
-        if (usingShizuku) ShellConnection.close(finish)
-        else if (active != null) active.stop(finish) else finish(null)
+        if (usingShizuku) ShellConnection.close(done = finish)
+        else if (active != null) active.stop(done = finish) else finish(null)
     }
 
     fun accepts(deviceId: Int) = running && mode == ProbeMode.CONTROLLER && deviceId == controllerId

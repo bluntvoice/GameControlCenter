@@ -9,7 +9,7 @@ class ControllerInput {
     private val axes = mutableSetOf<Button>()
     private val blockedAxes = mutableSetOf<Button>()
     private var axisPrimed = false
-    var state = ControllerState()
+    var state = ControllerState(hasMotion = false)
         private set
 
     fun reset() {
@@ -17,7 +17,14 @@ class ControllerInput {
         axes.clear()
         blockedAxes.clear()
         axisPrimed = false
-        state = ControllerState()
+        state = ControllerState(hasMotion = false)
+    }
+
+    fun resetMotion() {
+        axes.clear()
+        blockedAxes.clear()
+        axisPrimed = false
+        state = ControllerState(buttons = keys.toSet(), hasMotion = false)
     }
 
     fun key(event: KeyEvent, sessionStart: Long): Boolean {
@@ -74,7 +81,7 @@ class ControllerInput {
             Point(stick(MotionEvent.AXIS_RX), stick(MotionEvent.AXIS_RY))
         }
         state = ControllerState(Point(stick(MotionEvent.AXIS_X), stick(MotionEvent.AXIS_Y)),
-            right, keys + (axes - blockedAxes), lt, rt)
+            right, keys + (axes - blockedAxes), lt, rt, hasMotion = true)
     }
 
     companion object {
@@ -82,8 +89,18 @@ class ControllerInput {
             device.isExternal && (device.supportsSource(InputDevice.SOURCE_GAMEPAD) ||
                 device.supportsSource(InputDevice.SOURCE_JOYSTICK))
 
-        fun currentController() = InputDevice.getDeviceIds().asSequence().mapNotNull(InputDevice::getDevice)
-            .firstOrNull(::isController)
+        fun hasJoystickAxes(device: InputDevice?): Boolean = device != null &&
+            device.supportsSource(InputDevice.SOURCE_JOYSTICK) &&
+            device.getMotionRange(MotionEvent.AXIS_X, InputDevice.SOURCE_JOYSTICK) != null &&
+            device.getMotionRange(MotionEvent.AXIS_Y, InputDevice.SOURCE_JOYSTICK) != null
+
+        fun currentController(): InputDevice? {
+            val controllers = InputDevice.getDeviceIds().asSequence()
+                .mapNotNull(InputDevice::getDevice)
+                .filter(::isController)
+                .toList()
+            return controllers.firstOrNull(::hasJoystickAxes) ?: controllers.firstOrNull()
+        }
 
         val BUTTONS = mapOf(
             KeyEvent.KEYCODE_BUTTON_A to Button.A, KeyEvent.KEYCODE_BUTTON_B to Button.B,

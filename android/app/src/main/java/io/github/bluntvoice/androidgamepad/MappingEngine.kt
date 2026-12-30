@@ -8,6 +8,7 @@ data class ControllerState(
     val buttons: Set<Button> = emptySet(),
     val lt: Float = 0f,
     val rt: Float = 0f,
+    val hasMotion: Boolean = true,
 )
 
 data class Contact(val id: String, val point: Point, val anchor: Point = point)
@@ -26,6 +27,12 @@ class MappingEngine(
     // Keep continuous controls first at the pointer limit. Geometry is fixed for this session.
     private val bindings = profile.mappings.sortedBy { it.button != null }
         .map { it to viewport.pixel(it.point) }
+    private val joystickBinding = bindings.firstOrNull { it.first.action == Action.JOYSTICK }
+    val joystickId: String? = joystickBinding?.first?.id
+    val joystickAnchor: Point? = joystickBinding?.second
+    val joystickHitRadius: Float? = joystickBinding?.first?.extent?.let { extent ->
+        maxOf(extent.left, extent.right, extent.up, extent.down, 90f) * viewport.scale * 1.5f
+    }
     private val aimMappings = profile.mappings.filter { it.action == Action.AIM }
     private val aimOrder = compareBy<Mapping>({ started.getValue(requireNotNull(it.button)) }, { it.button })
     private var cameraPoint: Point? = null
@@ -41,6 +48,11 @@ class MappingEngine(
         lastMs = null
     }
 
+    fun isLeftNeutral(input: ControllerState): Boolean {
+        if (!input.hasMotion) return true
+        return recenter(input.left, calibration.leftCenter).radial(profile.parameters.leftDeadzone) == Point.Zero
+    }
+
     fun frame(input: ControllerState, now: Long): List<Contact> {
         val dt = lastMs?.let { (now - it).coerceIn(0, 30) / 1000f } ?: 0f
         lastMs = now
@@ -54,14 +66,18 @@ class MappingEngine(
             for (button in previous) if (button !in buttons) started.remove(button)
             previous = buttons.toSet()
         }
-        val leftAxis = recenter(input.left, calibration.leftCenter).radial(parameters.leftDeadzone)
-        val gain = minOf(parameters.leftSensitivity, 1f / hypot(leftAxis.x, leftAxis.y))
-        val left = Point(leftAxis.x * gain, leftAxis.y * gain)
-        val rawRight = recenter(input.right, calibration.rightCenter)
-        val right = Point(
-            rawRight.x * if (calibration.invertRightX) -1 else 1,
-            rawRight.y * if (calibration.invertRightY) -1 else 1,
-        ).radial(parameters.rightDeadzone, parameters.rightCurve)
+        val left = if (input.hasMotion) {
+            val leftAxis = recenter(input.left, calibration.leftCenter).radial(parameters.leftDeadzone)
+            val gain = minOf(parameters.leftSensitivity, 1f / hypot(leftAxis.x, leftAxis.y))
+            Point(leftAxis.x * gain, leftAxis.y * gain)
+        } else Point.Zero
+        val right = if (input.hasMotion) {
+            val rawRight = recenter(input.right, calibration.rightCenter)
+            Point(
+                rawRight.x * if (calibration.invertRightX) -1 else 1,
+                rawRight.y * if (calibration.invertRightY) -1 else 1,
+            ).radial(parameters.rightDeadzone, parameters.rightCurve)
+        } else Point.Zero
         var aim: Mapping? = null
         for (candidate in aimMappings) {
             if (candidate.button in buttons && (aim == null || aimOrder.compare(candidate, aim) > 0)) aim = candidate

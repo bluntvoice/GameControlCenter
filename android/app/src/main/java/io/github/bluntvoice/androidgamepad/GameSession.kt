@@ -60,6 +60,7 @@ object GameSession : InputManager.InputDeviceListener {
     private val controller = ControllerInput()
     private val autoResume = AutoResume()
     private val focusGuard = FocusGuard()
+    private val controllerDropGuard = ControllerDropGuard()
     private val panelContacts = PanelContactGuard()
     private val manualStick = ManualStickOverride()
     private lateinit var app: Application
@@ -79,6 +80,9 @@ object GameSession : InputManager.InputDeviceListener {
     private var choice = BackendChoice.AUTO
     private var editingRequested = false
     private var deviceId: Int? = null
+    private var boundDescriptor = ""
+    private var boundHasJoystickAxes = false
+    private var lastJoystickContact: Contact? = null
     private var started = 0L
     private var waitingSince = 0L
     private var token = 0
@@ -235,7 +239,8 @@ object GameSession : InputManager.InputDeviceListener {
         return true
     }
 
-    fun accepts(id: Int) = backend != null && deviceId == id && !releasing && !focusSuppressed
+    fun accepts(id: Int) = backend != null && deviceId == id && !releasing && !focusSuppressed &&
+        !controllerDropGuard.isHolding
 
     fun isSessionPress(event: KeyEvent) = event.downTime >= started
 
@@ -275,10 +280,11 @@ object GameSession : InputManager.InputDeviceListener {
         val incoming = event.device ?: return
         if (!ControllerInput.isController(incoming)) return
         val bound = InputDevice.getDevice(activeId)
-        if (bound == null || !ControllerInput.isController(bound)) {
-            Log.i(TAG, "controller_replaced old=$activeId new=${event.deviceId}")
-            centerControllerInput(flush = false)
-            stop("检测到手柄设备切换，正在重新连接", GameStatus.PAUSED)
+        val boundMissing = bound == null || !ControllerInput.isController(bound)
+        if (boundMissing || (controllerDropGuard.isHolding &&
+                controllerDropGuard.matchesReplacement(boundDescriptor, incoming.descriptor,
+                    ControllerInput.hasJoystickAxes(incoming)))) {
+            rebindController(incoming, "motion_replace")
         }
     }
 
@@ -351,10 +357,14 @@ object GameSession : InputManager.InputDeviceListener {
         }
         // Release contacts mapped to the previous orientation before switching to the new coordinates.
         hadContacts = false
+        lastJoystickContact = null
         backend?.frame(emptyList())
         screenContacts = if (screenContacts != null) ScreenContacts() else null
         manualStick.reset()
         deviceId = attached.id
+        boundDescriptor = attached.descriptor
+        boundHasJoystickAxes = ControllerInput.hasJoystickAxes(attached)
+        controllerDropGuard.reset()
         region = viewport
         engine = prepared
         lastTargetCheck = SystemClock.uptimeMillis()
@@ -379,11 +389,14 @@ object GameSession : InputManager.InputDeviceListener {
 
     private fun exitFocusSuppressed(): Boolean {
         if (!focusSuppressed) return true
-        val activeDevice = deviceId?.let(InputDevice::getDevice)
-        if (activeDevice == null || !ControllerInput.isController(activeDevice)) {
-            centerControllerInput(flush = false)
-            stop("手柄已断开，等待重连后自动恢复", GameStatus.PAUSED)
+        val activeDevice = deviceId?.let(InputDevice::getDevice)?.takeIf(ControllerInput::isController)
+            ?: findReplacementController()
+        if (activeDevice == null) {
+            handleControllerMissing("focus_return_missing")
             return false
+        }
+        if (activeDevice.id != deviceId || controllerDropGuard.isHolding) {
+            rebindController(activeDevice, "focus_return_rebind")
         }
         controller.reset()
         manualStick.reset()
@@ -405,9 +418,91 @@ object GameSession : InputManager.InputDeviceListener {
         mutableInput.value = InputSnapshot()
         overlay?.pressed(emptySet())
         if (flush) {
-            hadContacts = false
-            backend?.frame(emptyList())
+            releaseControllerContactsSafely()
         }
+    }
+
+    private fun releaseControllerContactsSafely() {
+        val stick = lastJoystickContact
+        lastJoystickContact = null
+        hadContacts = false
+        if (!focusSuppressed && stick != null) {
+            val recenter = stick.copy(point = stick.anchor)
+            val filtered = panelContacts.filter(listOf(recenter)) { overlay?.covers(it) == true }
+            backend?.frame(screenContacts?.combine(filtered) ?: filtered)
+        }
+        backend?.frame(screenContacts?.combine(emptyList()) ?: emptyList())
+    }
+
+    private fun findReplacementController(): InputDevice? {
+        val controllers = InputDevice.getDeviceIds().asSequence()
+            .mapNotNull(InputDevice::getDevice)
+            .filter(ControllerInput::isController)
+            .toList()
+        if (controllers.isEmpty()) return null
+        val byId = deviceId?.let { id -> controllers.firstOrNull { it.id == id } }
+        if (byId != null) return byId
+        if (boundDescriptor.isNotBlank()) {
+            controllers.firstOrNull {
+                it.descriptor == boundDescriptor && ControllerInput.hasJoystickAxes(it)
+            }?.let { return it }
+            controllers.firstOrNull { it.descriptor == boundDescriptor }?.let { return it }
+        }
+        return controllers.firstOrNull {
+            controllerDropGuard.matchesReplacement(boundDescriptor, it.descriptor,
+                ControllerInput.hasJoystickAxes(it))
+        }
+    }
+
+    private fun handleControllerMissing(source: String): Boolean {
+        val now = SystemClock.uptimeMillis()
+        val wasHolding = controllerDropGuard.isHolding
+        if (controllerDropGuard.shouldHold(now)) {
+            if (!wasHolding) {
+                Log.i(TAG, "controller_hold source=$source old=$deviceId desc=$boundDescriptor")
+                manualStick.reset()
+                centerControllerInput(flush = true)
+            } else {
+                // Keep controller contacts released while waiting for the brief BLE reconnect.
+                backend?.frame(screenContacts?.combine(emptyList()) ?: emptyList())
+            }
+            return true
+        }
+        Log.i(TAG, "controller_hold_expired source=$source old=$deviceId elapsedMs=${controllerDropGuard.elapsedMs(now)}")
+        controllerDropGuard.reset()
+        centerControllerInput(flush = false)
+        stop("手柄已断开，等待重连后自动恢复", GameStatus.PAUSED)
+        return false
+    }
+
+    private fun rebindController(attached: InputDevice, reason: String) {
+        val oldId = deviceId
+        val selected = profile ?: return
+        val activeRegion = region ?: return
+        val elapsed = controllerDropGuard.elapsedMs(SystemClock.uptimeMillis())
+        if (!controllerDropGuard.isHolding) {
+            releaseControllerContactsSafely()
+        }
+        if (oldId != null && oldId != attached.id) {
+            service?.forgetDevice(oldId)
+        }
+        val prepared = runCatching {
+            MappingEngine(selected, activeRegion.mapping, repository.calibration(attached))
+        }.getOrElse {
+            stop(it.message ?: "手柄重连后无法重建映射", GameStatus.PAUSED)
+            return
+        }
+        controller.reset()
+        manualStick.reset()
+        panelContacts.reset()
+        engine = prepared
+        deviceId = attached.id
+        boundDescriptor = attached.descriptor
+        boundHasJoystickAxes = ControllerInput.hasJoystickAxes(attached)
+        started = SystemClock.uptimeMillis()
+        controllerDropGuard.reset()
+        lastTargetCheck = 0L
+        Log.i(TAG, "controller_rebound reason=$reason old=$oldId new=${attached.id} elapsedMs=$elapsed")
     }
 
     private fun stopSession(reason: String, status: GameStatus, afterRelease: (() -> Unit)? = null) {
@@ -445,7 +540,11 @@ object GameSession : InputManager.InputDeviceListener {
         engine = null
         region = null
         deviceId = null
+        boundDescriptor = ""
+        boundHasJoystickAxes = false
+        lastJoystickContact = null
         controller.reset()
+        controllerDropGuard.reset()
         panelContacts.reset()
         manualStick.reset()
         focusGuard.reset()
@@ -751,6 +850,10 @@ object GameSession : InputManager.InputDeviceListener {
         }
         region = viewport
         deviceId = attached.id
+        boundDescriptor = attached.descriptor
+        boundHasJoystickAxes = ControllerInput.hasJoystickAxes(attached)
+        controllerDropGuard.reset()
+        lastJoystickContact = null
         publish(GameStatus.STARTING, "正在准备触控会话", backendName, viewport.mapping)
         fun fail(message: String) {
             if (currentToken == token) stop(message, failureStatus)
@@ -816,13 +919,31 @@ object GameSession : InputManager.InputDeviceListener {
     private fun render(checkTarget: Boolean = false) {
         val activeDeviceId = deviceId
         val activeDevice = activeDeviceId?.let(InputDevice::getDevice)
-        if (activeDeviceId != null && (activeDevice == null || !ControllerInput.isController(activeDevice))) {
-            centerControllerInput(flush = false)
-            stop("手柄已断开，等待重连后自动恢复", GameStatus.PAUSED)
-            return
+        val activeValid = activeDevice != null && ControllerInput.isController(activeDevice)
+        if (controllerDropGuard.isHolding) {
+            val replacement = if (activeValid && (!boundHasJoystickAxes || ControllerInput.hasJoystickAxes(activeDevice))) {
+                activeDevice
+            } else {
+                findReplacementController()
+            }
+            if (replacement != null) {
+                rebindController(replacement, "render_rebind")
+            } else {
+                handleControllerMissing("render_hold")
+                return
+            }
+        } else if (activeDeviceId != null && !activeValid) {
+            val replacement = findReplacementController()
+            if (replacement != null && replacement.id != activeDeviceId) {
+                rebindController(replacement, "render_replace")
+            } else {
+                handleControllerMissing("render_missing")
+                return
+            }
         }
         if (focusSuppressed) {
             hadContacts = false
+            lastJoystickContact = null
             backend?.frame(emptyList())
             return
         }
@@ -836,6 +957,9 @@ object GameSession : InputManager.InputDeviceListener {
             rawGenerated
         }
         val controllerContacts = panelContacts.filter(generated) { overlay?.covers(it) == true }
+        lastJoystickContact = activeEngine.joystickId?.let { id ->
+            controllerContacts.firstOrNull { it.id == id }
+        }
         val contacts = screenContacts?.combine(controllerContacts) ?: controllerContacts
         if (contacts.isNotEmpty() && (checkTarget || !hadContacts || now - lastTargetCheck >= 48)) {
             val selected = profile ?: return
@@ -913,14 +1037,16 @@ object GameSession : InputManager.InputDeviceListener {
         val activeId = this.deviceId
         if (backend != null && !releasing && activeId != null && activeId != deviceId) {
             val active = InputDevice.getDevice(activeId)
-            val replaced = active == null || !ControllerInput.isController(active) ||
-                (active.descriptor.isNotBlank() && active.descriptor == device.descriptor &&
-                    ControllerInput.hasJoystickAxes(device))
-            if (replaced) {
-                Log.i(TAG, "controller_added_replace old=$activeId new=$deviceId")
-                centerControllerInput(flush = false)
-                stop("手柄重新接入，正在切换设备", GameStatus.PAUSED)
+            val activeMissing = active == null || !ControllerInput.isController(active)
+            val sameDescriptor = boundDescriptor.isNotBlank() && boundDescriptor == device.descriptor &&
+                ControllerInput.hasJoystickAxes(device)
+            if (activeMissing || controllerDropGuard.isHolding || sameDescriptor) {
+                rebindController(device, "device_added")
+                return
             }
+        } else if (backend != null && !releasing && activeId == deviceId && controllerDropGuard.isHolding) {
+            rebindController(device, "device_readded_same_id")
+            return
         }
         val target = profile ?: runCatching { repository.load(repository.selectedId) }.getOrNull()
         toast("手柄已连接 · ${device.name}", target)
@@ -931,8 +1057,12 @@ object GameSession : InputManager.InputDeviceListener {
         pausedConnection = null
         autoResume.resetWindow()
         if (deviceId == this.deviceId) {
-            centerControllerInput(flush = false)
-            stop("手柄已断开，等待重连后自动恢复", GameStatus.PAUSED)
+            if (backend != null && !releasing) {
+                handleControllerMissing("device_removed")
+            } else {
+                centerControllerInput(flush = false)
+                stop("手柄已断开，等待重连后自动恢复", GameStatus.PAUSED)
+            }
         } else if (screenContacts?.usesDevice(deviceId) == true) {
             stop("触摸设备已断开", GameStatus.PAUSED)
         }
@@ -942,8 +1072,19 @@ object GameSession : InputManager.InputDeviceListener {
         pausedConnection = null
         autoResume.resetWindow()
         if (deviceId == this.deviceId) {
-            centerControllerInput(flush = false)
-            stop("手柄能力已变化，正在重新识别", GameStatus.PAUSED)
+            val device = InputDevice.getDevice(deviceId)
+            val stillController = ControllerInput.isController(device)
+            val hasAxes = ControllerInput.hasJoystickAxes(device)
+            if (controllerDropGuard.shouldIgnoreDeviceChange(stillController, boundHasJoystickAxes, hasAxes)) {
+                Log.i(TAG, "controller_change_kept device=$deviceId hasAxes=$hasAxes")
+                return
+            }
+            if (backend != null && !releasing) {
+                handleControllerMissing("device_changed")
+            } else {
+                centerControllerInput(flush = false)
+                stop("手柄能力已变化，正在重新识别", GameStatus.PAUSED)
+            }
         }
     }
 

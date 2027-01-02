@@ -78,6 +78,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -266,17 +267,23 @@ class MainActivity : ComponentActivity() {
                 dismissButton = { TextButton(onClick = { duplicateTitle = null }) { Text("取消") } },
             )
         }
-        ConsoleLayout(page, { page = it }, notifications) { padding ->
-            var viewport by remember { mutableStateOf(Rect.Zero) }
-            val scroll = rememberScrollState()
-            Box(Modifier.fillMaxSize().padding(padding).onGloballyPositioned { viewport = it.boundsInRoot() },
+        val scrollStates = Page.entries.associateWith { entry ->
+            key(entry) { rememberScrollState() }
+        }
+        ConsoleLayout(page, { page = it }, notifications) { currentPage, padding ->
+            var viewport by remember(currentPage) { mutableStateOf(Rect.Zero) }
+            val scroll = scrollStates.getValue(currentPage)
+            Box(Modifier.fillMaxSize().padding(padding).onGloballyPositioned {
+                val bounds = it.boundsInRoot()
+                if (viewport != bounds) viewport = bounds
+            },
                 contentAlignment = Alignment.TopCenter) {
                 Column(
                     Modifier.widthIn(max = 680.dp).fillMaxWidth().verticalScroll(scroll)
                         .padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    when (page) {
+                    when (currentPage) {
                         Page.HOME -> Dashboard(
                             profile, session, attached, accessReady, accessEnabled, foregroundProtected, shellReachable, shellReady, backend,
                             start = { launchGame(false) },
@@ -469,7 +476,7 @@ class MainActivity : ComponentActivity() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ConsoleLayout(page: Page, select: (Page) -> Unit, notifications: SnackbarHostState,
-    content: @Composable (PaddingValues) -> Unit) {
+    content: @Composable (Page, PaddingValues) -> Unit) {
     val size = LocalWindowInfo.current.containerSize
     val rail = with(LocalDensity.current) { size.width >= 600.dp.toPx() && size.height >= 320.dp.toPx() }
     val icons = listOf(Icons.Filled.Home, Icons.AutoMirrored.Filled.List, Icons.Filled.Info, Icons.Filled.Settings)
@@ -495,7 +502,9 @@ private fun ConsoleLayout(page: Page, select: (Page) -> Unit, notifications: Sna
                 }
             },
         ) { padding ->
-            pageState.SaveableStateProvider(page.name) { content(padding) }
+            pageState.SaveableStateProvider(page.name) {
+                key(page) { content(page, padding) }
+            }
         }
     }
 }

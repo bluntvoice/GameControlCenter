@@ -6,6 +6,19 @@ Android 17 真机开发项目。已实现 Shizuku 游戏控制、本地方案、
 
 ## 版本更新记录
 
+### `0.1.1-beta.2`（2027-01-02 · `versionCode 33`）
+
+#### 修复
+- 修复「诊断」与「设置」标签页之间双向切换卡住（标题栏与底栏切换、正文仍停留在上一页且无法上下滚动）的问题：`ConsoleLayout` 显式传入 `currentPage` 并用 `key(page)` 包裹页面内容，4 个页面的 `ScrollState` 提升至顶层独立维护，并避免 `onGloballyPositioned` 在区域未变化时重复写入状态。
+
+### `0.1.1-beta.1`（2027-01-01 · `versionCode 32`）
+
+#### 优化
+- 新增手柄瞬断重连宽限期（`ControllerDropGuard`，`2500ms`）：覆盖 Xbox 手柄 BLE 监管超时瞬断秒重连场景，断开瞬间立即安全归中并抬起虚拟手柄触点（不影响触屏并用模式下的真实手指触点），宽限期内回归则无感重绑 `deviceId` 并重置输入状态，不再拆掉 Shizuku 会话或弹出暂停提示。
+
+#### 修复
+- 修复 `onInputDeviceChanged` 在设备仍具备有效手柄与摇杆能力时无条件停控重建会话的问题。
+
 ### `0.1.0`（2026-12-30 · `versionCode 31` · [Release](https://github.com/bluntvoice/GameControlCenter/releases/tag/android-v0.1.0)）
 
 #### 正式版说明

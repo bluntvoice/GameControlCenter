@@ -38,4 +38,35 @@ class FocusGuardTest {
         assertFalse(verifier.stillConnected(readSucceeded = false, matches = false))
         assertFalse(verifier.stillConnected(readSucceeded = true, matches = false))
     }
+
+    @Test fun controllerDropGuardHoldsBriefReconnectsAndExpiresAfterGrace() {
+        val guard = ControllerDropGuard(graceMs = 2500L)
+        assertFalse(guard.isHolding)
+        assertTrue(guard.shouldHold(now = 1000L))
+        assertTrue(guard.isHolding)
+        // Observed Xbox BLE reconnects ranged from 39ms to 1440ms.
+        assertTrue(guard.shouldHold(now = 1039L))
+        assertTrue(guard.shouldHold(now = 2440L))
+        assertTrue(guard.shouldHold(now = 3499L))
+        assertFalse(guard.shouldHold(now = 3500L))
+
+        guard.reset()
+        assertFalse(guard.isHolding)
+        assertTrue(guard.shouldHold(now = 10_000L))
+        assertEquals(0L, guard.elapsedMs(now = 10_000L))
+        assertEquals(74L, guard.elapsedMs(now = 10_074L))
+    }
+
+    @Test fun controllerDropGuardKeepsValidDeviceChangesAndMatchesDescriptor() {
+        val guard = ControllerDropGuard()
+        assertTrue(guard.shouldIgnoreDeviceChange(stillController = true, hadJoystickAxes = true, hasJoystickAxes = true))
+        assertFalse(guard.shouldIgnoreDeviceChange(stillController = true, hadJoystickAxes = true, hasJoystickAxes = false))
+        assertFalse(guard.shouldIgnoreDeviceChange(stillController = false, hadJoystickAxes = true, hasJoystickAxes = true))
+        assertTrue(guard.shouldIgnoreDeviceChange(stillController = true, hadJoystickAxes = false, hasJoystickAxes = false))
+
+        assertTrue(guard.matchesReplacement("abc", "abc", candidateHasJoystickAxes = true))
+        assertFalse(guard.matchesReplacement("abc", "xyz", candidateHasJoystickAxes = true))
+        assertFalse(guard.matchesReplacement("abc", "abc", candidateHasJoystickAxes = false))
+        assertTrue(guard.matchesReplacement("", "xyz", candidateHasJoystickAxes = true))
+    }
 }

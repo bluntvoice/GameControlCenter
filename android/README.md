@@ -6,6 +6,12 @@ Android 17 真机开发项目。已实现 Shizuku 游戏控制、本地方案、
 
 ## 版本更新记录
 
+### `0.1.1`（2027-01-02 · `versionCode 34` · [Release](https://github.com/bluntvoice/GameControlCenter/releases/tag/android-v0.1.1)）
+
+#### 正式版说明
+- 基于 `0.1.1-beta.2` 真机验收通过后正式发布 `v0.1.1` Release 包（沿用既有签名证书，`v0.1.0` 及测试版用户可直接覆盖安装，保留本地方案与全部设置）。
+- 整合手柄瞬断重连宽限期（`ControllerDropGuard`，`2500ms`）、`onInputDeviceChanged` 防误停优化，以及「诊断」与「设置」标签页双向切换卡住与滚动状态隔离修复。
+
 ### `0.1.1-beta.2`（2027-01-02 · `versionCode 33`）
 
 #### 修复
